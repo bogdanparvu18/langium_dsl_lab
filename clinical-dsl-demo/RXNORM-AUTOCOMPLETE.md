@@ -1,6 +1,6 @@
 # Apply a default RxNorm product with Tab
 
-In a trusted VS Code workspace type `ac` or `ace` on a new line and press **Tab**. The editor applies the configured Tylenol Extra Strength presentation and names the declaration `acetaminophen`, its verified RxNorm ingredient. The brand shorthand `tyle` selects the same product. Alternatively, `as` or `asp` selects the configured aspirin presentation. These prefixes are case-insensitive and need no quotes.
+Type an ingredient or brand prefix on a new line in a trusted VS Code workspace. For example, type `ibu` for ibuprofen, or `tyl` or `tyle` for Tylenol. Once the local service verifies the product and its source, the editor previews the declaration. Press **Tab** to insert it as editable text. The Medication name comes from the product’s RxNorm ingredients. Existing same-file Plan references follow a renamed declaration.
 
 With the bundled Tylenol mapping and the July 3, 2024 Canadian monograph, the generated declaration is
 
@@ -16,11 +16,19 @@ For the aspirin 500 mg oral tablet (RxCUI `198471`, DIN `02150336`), the Novembe
 Medication aspirin: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
 ```
 
-As you type the first two or three letters, a read-only inline preview shows the proposed declaration. The product catalog supplies the route and strength. Dose and frequency appear when the matching verified PDF is already cached and contains a supported instruction. Press Tab to write the editable declaration. Typing alone never downloads a PDF. If the preview is hidden, enable `editor.inlineSuggest.enabled`.
+For the marketed ibuprofen 200 mg tablet (RxCUI `310965`, DIN `02439689`), the draft with the lower of the two labelled tablet counts is
+
+```text
+Medication ibuprofen: dose 200 mg route PO frequency 4-6H PRN strength 200 mg
+```
+
+The tablet count, interval, as-needed condition and daily ceiling are read together from the selected presentation’s document. [Ibuprofen monograph](https://pdf.hres.ca/dpd_pm/00082918.PDF).
+
+Prefixes of two or more characters are matched case-insensitively. Explicit workspace preferences take precedence. Other prefixes are looked up in the imported RxNorm and Canadian Drug Product Database catalogs. A clear match can trigger a first-use download of the English Health Canada monograph. Subsequent previews reuse the verified local PDF. The preview leaves your document unchanged until Tab. To display it, enable `editor.inlineSuggest.enabled`.
 
 Hover over **Product Details** below the medication to see the full RxNorm product name, RxCUI, DIN, release, current order fields and, once the PDF is recorded, its checksum. Click the control to keep those details open. Enable VS Code's `editor.codeLens` setting if the control is hidden. A verified regimen also shows its population, indication when stated, and PDF page in the same workspace. To open the PDF, place the cursor in the medication and run **Clinical DSL: Open Health Canada Product Monograph**.
 
-## Set up the default
+## Set up the catalog and optional product preferences
 
 Use the matching `scala-testing-lab` checkout with the RxNorm release, Canadian Drug Product Database (DPD) and monographs installed by bootstrap. Start the local terminology service in the Scala checkout:
 
@@ -52,7 +60,7 @@ The extension ships with this configuration. Set the release to the one imported
 
 Each entry maps a product shortcut and optional `substances` search terms to one exact RxNorm product and Canadian DIN. Keep both identifiers as strings to preserve leading zeroes. The project defines the preferred presentation. The service returns the ingredients from RxNorm, and these determine the medication name written in the document.
 
-Two or more typed characters can match a shortcut or substance. The shipped Tylenol entry has `default: true`, so Tab immediately after a declaration’s colon applies Tylenol. An ambiguous prefix leaves the draft in place until you type enough characters to identify a single product. The local service verifies the RxCUI and DIN together for the configured release.
+A preference pins a specific Canadian presentation. An existing preferred product such as Tylenol Extra Strength can coexist with newly discovered products. On an empty colon the editor can use a workspace preference marked `default: true`. For a typed prefix the catalog resolves the matching ingredient or brand and checks which presentations are marketed in Canada. With no preference, a uniquely matched family uses the lowest verified marketed strength of a plain, single-ingredient oral tablet when available. Other formulations must resolve uniquely. Where several unrelated marketed ingredients match, type more letters. The bootstrap manifest seeds the cache for a few products. Other prescriptions use the same catalog discovery and monograph lookup. Product Details identifies the actual presentation and downloaded PDF.
 
 ## Where the inline values come from
 

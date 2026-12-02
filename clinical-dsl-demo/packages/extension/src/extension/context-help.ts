@@ -78,7 +78,7 @@ function medicationHelp(node: Medication, field: string | undefined): string {
     const bindingExample = 'product "Demo tablet" rxcui "900001" (fictional example)';
     if (missingProduct || missingId) missingExamples.push(bindingExample);
     const completionExample = missingExamples.length ? ` To complete, for example: ${missingExamples.join(', ')}.` : '';
-    const selection = `Type a prefix directly after the colon, for example Medication ${node.name || 'DemoMed'}: tyle. Press Tab to use the configured default. Product Details shows its name and identifiers.`;
+    const selection = `Type a prefix directly after the colon, for example Medication ${node.name || 'DemoMed'}: tyle. Press Tab to apply the verified catalog product. Product Details shows its name and identifiers.`;
     let example = selection;
     if (field === 'strength') example = node.productName && node.rxcui
         ? 'Product strength example: strength 325 mg. Product Details identifies the bound product.'
@@ -115,7 +115,7 @@ export function contextHelpMessage(text: string, offset: number): string {
     const model = parseClinicalDocument(text);
     const target = productTargetAt(text, offset, model);
     if (target?.kind === 'standalone') {
-        return 'Type a product prefix on its own line, for example tyle, then press Tab to use its configured default. The Medication declaration shows dose, route, frequency and strength. Product Details shows the product identity.';
+        return 'Type a product prefix on its own line, for example tyle, then press Tab to apply the verified catalog product. The Medication declaration shows dose, route, frequency and strength. Product Details shows the product identity.';
     }
     if (target?.kind === 'bare') return medicationHelp(target.medication, undefined);
     const declarations: AstNode[] = [...model.patient, ...model.medication, ...model.plan, ...model.display]
@@ -128,7 +128,7 @@ export function contextHelpMessage(text: string, offset: number): string {
     if (isPlan(node)) return planHelp(node, field, model);
     if (isPatient(node)) return 'Patient NAME: age NUMBER, condition IDENTIFIER';
     if (isDisplayPlan(node)) return 'show PLAN — selects a plan for JSON preview and RxNorm export.';
-    return 'Type a prefix such as tyle and press Tab to create a Medication with its configured default. You can also start with Medication DemoMed: dose 10mg, route PO, frequency BID.';
+    return 'Type a prefix such as tyle and press Tab to create a Medication from the catalog. You can also start with Medication DemoMed: dose 10mg, route PO, frequency BID.';
 }
 
 /** The key binding consumes ? before it reaches the document or language server. */

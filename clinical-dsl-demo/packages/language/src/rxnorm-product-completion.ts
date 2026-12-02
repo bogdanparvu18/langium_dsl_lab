@@ -137,10 +137,11 @@ export function productCompletion(document: LangiumDocument, target: ProductComp
     }
     return {
         label: product.name,
-        data: { presentation: product.presentation },
+        data: { presentation: product.presentation, lookupQuery: product.lookupQuery, selectionReason: product.selectionReason,
+            lookupMode: product.lookupMode, regimenVerified: product.regimenVerified },
         kind: CompletionItemKind.Value,
         detail: `Default · RxCUI ${product.rxcui} · DIN ${product.din}`,
-        documentation: { kind: 'plaintext', value: 'Use the configured default. View its identity and monograph in Product Details.' },
+        documentation: { kind: 'plaintext', value: product.selectionReason ?? 'View the verified Canadian presentation and monograph in Product Details.' },
         filterText: prefix || product.name,
         sortText: '0_default',
         preselect: true,

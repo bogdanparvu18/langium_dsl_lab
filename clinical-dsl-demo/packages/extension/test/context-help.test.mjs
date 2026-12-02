@@ -156,7 +156,7 @@ test('binding help explains the missing counterpart and shows a concrete syntax 
   }
 });
 
-test('help explains the configured default and where to inspect its identity', async () => {
+test('help explains catalog completion and where to inspect its identity', async () => {
   for (const source of ['tyle', 'Patient DemoPatient: age 30, condition DemoCondition\ntyle']) {
     const { message, commands } = await help(source, 'Show suggestions');
     assert.match(message, /on its own line, for example tyle/);
@@ -167,6 +167,6 @@ test('help explains the configured default and where to inspect its identity', a
   const source = 'Medication MorningMedication: tyle dose 10mg route PO frequency BID';
   const { message } = await help(source, undefined, false, source.indexOf('tyle') + 4);
   assert.match(message, /Medication MorningMedication: tyle/);
-  assert.match(message, /configured default/);
+  assert.match(message, /verified catalog product/);
   assert.doesNotMatch(message, /Missing or incomplete: dose/);
 });

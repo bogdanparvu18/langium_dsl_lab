@@ -200,13 +200,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     await languageClient.start();
     started = true;
-    const lookup: Parameters<typeof registerDefaultProductTab>[1] = params =>
-        languageClient.sendRequest('clinical-dsl/defaultProductAt', params);
-    const dismissPreview = registerSubstancePreview(context, lookup);
-    registerDefaultProductTab(context, params => {
-        dismissPreview();
-        return lookup(params);
-    });
+    let dismissPreview: (() => void) | undefined;
+    const lookup = registerDefaultProductTab(context, (params, token) => languageClient.sendRequest('clinical-dsl/defaultProductAt', params, token),
+        () => dismissPreview?.());
+    dismissPreview = registerSubstancePreview(context, lookup);
     refresh.fire();
 }
 

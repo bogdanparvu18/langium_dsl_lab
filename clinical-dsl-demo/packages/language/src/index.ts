@@ -5,7 +5,7 @@ export { findProductTarget } from './rxnorm-completion-target.js';
 export * from './generated/ast.js';
 export * from './generated/grammar.js';
 export * from './generated/module.js';
-export { searchOptions, matchDefaultProduct, matchDefaultProductAt } from './rxnorm-product-search.js';
+export { searchOptions, productLookupTarget, type ProductLookupTarget, matchDefaultProduct, matchDefaultProductAt } from './rxnorm-product-search.js';
 export { formatFrequency, normalizeFrequency } from './frequency.js';
 export { readMonographSource, monographSourceEdits, monographSourceComments, type MonographSource } from './monograph-source.js';
 export { monographIssueRange } from './monograph-validation.js';

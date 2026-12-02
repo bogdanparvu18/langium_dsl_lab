@@ -27,7 +27,7 @@ The command is **Clinical DSL: Context Help (?)** in the Command Palette. Its de
 
 Medication and plan keywords and their supported values accept mixed case. Units, routes and frequencies are normalized for downstream processing. The patient declaration keeps its existing structure.
 
-Type `ac` or `ace` on a new line, then press **Tab** to insert the configured Tylenol Extra Strength product under its RxNorm ingredient name, `acetaminophen`. Typing `as` or `asp` selects the configured aspirin 500 mg oral tablet. The inline preview shows the proposed declaration as you type. Tab writes it to the document. The preview uses the local catalog and previously cached PDF, and typing does not start a download. An existing declaration such as `Medication Dimineata: ace` also takes the ingredient name and its linked Plan references in the same file are updated. Each product has its own configured RxCUI and Canadian DIN.
+Type an ingredient or brand prefix on a new line in a trusted VS Code workspace. For example, type `ibu` for ibuprofen, or `tyl` or `tyle` for Tylenol. Once the local service verifies the product and its source, the editor previews the declaration. Press **Tab** to insert it as editable text. The Medication name comes from the product’s RxNorm ingredients. Existing same-file Plan references follow a renamed declaration.
 
 For the configured Tylenol presentation and its July 2024 monograph the generated declaration is
 
@@ -170,7 +170,7 @@ Use only one declaration with a given medication name in a document; names that 
 
 Supported units are normalized to lowercase, while routes and frequencies are normalized to uppercase before projection. Strengths such as `160MG/5ML` and `160 mg / 5 ml` become `160 mg/5 ml`. Product strength and dose form are distinct from the administered dose. Normalization does not rewrite the user's document.
 
-The Medication identifier is the name used by Plan references. On default completion the editor derives it from the exact product’s RxNorm ingredient names. Scala checks the saved product ID and canonical display against the RxNorm release and checks the Canadian DIN and PDF revision for a pinned monograph. Configure additional entries in `clinicalDsl.rxnorm.defaultProducts` with their RxCUI, DIN and any substance search names.
+The Medication identifier is the name used by Plan references. On default completion the editor derives it from the exact product’s RxNorm ingredient names. Scala checks the saved product ID and canonical display against the RxNorm release and checks the Canadian DIN and PDF revision for a pinned monograph. Set an optional priority product in `clinicalDsl.rxnorm.defaultProducts` when a workspace needs a specific RxCUI and DIN. Other products are discovered automatically.
 
 ### 3.4 Plans and typed cross-references
 

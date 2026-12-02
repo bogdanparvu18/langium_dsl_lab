@@ -79,7 +79,7 @@
                     "type": "boolean",
                     "default": true,
                     "scope": "resource",
-                    "description": "Complete the configured default product from a typed prefix on a new line or in a Medication declaration. Requires the local Scala product-search service."
+                    "description": "Complete a medication from an ingredient or brand prefix using the local RxNorm and Canadian product catalogs."
                 },
                 "clinicalDsl.rxnorm.defaultProducts": {
                     "type": "object",
@@ -99,7 +99,7 @@
                             "default": { "type": "boolean", "description": "Use this presentation on an empty Medication declaration when multiple shortcuts are configured." }
                         }
                     },
-                    "description": "Preferred products by substance or brand shortcut. Type at least two characters of a shortcut or configured substance to apply its exact RxCUI and Canadian DIN."
+                    "description": "Optional preferences for exact RxCUI and Canadian DIN pairs. Other ingredient and brand prefixes are looked up in the imported catalogs automatically."
                 },
                 "clinicalDsl.rxnorm.searchUrl": {
                     "type": "string",

@@ -4,7 +4,7 @@ import { parseHelper } from 'langium/test';
 import { CancellationTokenSource, type CompletionItem, type TextEdit } from 'vscode-languageserver';
 import { createClinicalDslServices } from '../src/clinical-dsl-module.js';
 import { ClinicalDslCompletionProvider } from '../src/clinical-dsl-completion-provider.js';
-import { RxNormProductSearch, searchOptions, matchDefaultProduct, matchDefaultProductAt, type RxNormSearchOptions } from '../src/rxnorm-product-search.js';
+import { RxNormProductSearch, searchOptions, matchDefaultProduct, productLookupTarget, type RxNormSearchOptions } from '../src/rxnorm-product-search.js';
 import { readMonographSource } from '../src/monograph-source.js';
 import type { Model } from '../src/generated/ast.js';
 
@@ -15,6 +15,11 @@ const product = { rxcui: '900001', display: 'Aspirin fixture product', tty: 'SCD
 function response(extra = {}) {
     return new Response(JSON.stringify({ release: options.release, rxcui: product.rxcui, rxnormDisplay: product.display,
         items: [{ din: '00012346', ingredientNames: ['aspirin'] }, { din: '00012345', ingredientNames: ['other'] }], ...extra }));
+}
+const discovered = { rxcui: '900018', din: '00012348', display: 'Synthetic 25 mg Tablet [Brand X]',
+    ingredientNames: ['synthetic ingredient'], routes: ['ORAL'], strength: '25 mg', brandName: 'Brand X' };
+function discovery(query: string, status = 'selected', item: unknown = discovered) {
+    return new Response(JSON.stringify({ release: options.release, query, status, ...(status === 'selected' ? { item, reason: 'Synthetic catalog selection rule.', regimenVerified: true } : {}) }));
 }
 afterEach(() => vi.unstubAllGlobals());
 
@@ -30,17 +35,15 @@ describe('local RxNorm product search', () => {
     });
 
     test('only an unambiguous configured shortcut can identify an exact product', () => {
-        expect(matchDefaultProduct('TYLe')?.rxcui).toBe('209459');
-        expect(matchDefaultProduct('aceta')?.rxcui).toBe('209459');
-        expect(matchDefaultProduct('aspi')?.rxcui).toBe('198471');
-        expect(matchDefaultProduct('')?.rxcui).toBe('209459');
-        expect(matchDefaultProductAt('', undefined, 'ASPIRIN')?.rxcui).toBe('198471');
-        expect(matchDefaultProductAt('', undefined, 'Morning')?.rxcui).toBe('209459');
+        expect(matchDefaultProduct('TYLe')).toBeUndefined();
+        expect(productLookupTarget('TYLe')).toEqual({ kind: 'catalog', query: 'tyle' });
+        expect(productLookupTarget('', undefined, 'aspirin')).toEqual({ kind: 'catalog', query: 'aspirin' });
+        expect(productLookupTarget('', undefined)).toBeUndefined();
         expect(matchDefaultProduct('x', defaultProducts)).toBeUndefined();
         expect(matchDefaultProduct('', defaultProducts)).toBeUndefined();
         const samePrefix = { ...defaultProducts, 'Aspirin B': { rxcui: '900004', din: '00012344' } };
         expect(matchDefaultProduct('aspi', samePrefix)).toBeUndefined();
-        expect(matchDefaultProductAt('', { ...samePrefix, Metformin: { ...defaultProducts.Metformin, default: true } }, 'aspi')).toBeUndefined();
+        expect(productLookupTarget('', { ...samePrefix, Metformin: { ...defaultProducts.Metformin, default: true } }, 'aspi')).toBeUndefined();
         expect(matchDefaultProduct('ASPIRIN', samePrefix)?.rxcui).toBe('900001');
         expect(matchDefaultProduct('', { Aspirin: defaultProducts.Aspirin })?.din).toBe('00012346');
         expect(matchDefaultProduct('aspi', { Aspirin: { din: '4' } })).toBeUndefined();
@@ -82,6 +85,78 @@ describe('local RxNorm product search', () => {
         expect(await search.search('example', stale)).toBeUndefined();
     });
 
+    test('discovers unconfigured products from only the normalized prefix, caches by release and echoes the verified query', async () => {
+        const fetcher = vi.fn(async (url: URL, init?: RequestInit) => {
+            expect(url.pathname).toBe('/default-product');
+            expect([...url.searchParams.keys()].sort()).toEqual(['q', 'release']);
+            expect(init?.headers).toHaveProperty('X-Aurora-Client', 'vscode');
+            return discovery(url.searchParams.get('q')!);
+        });
+        const search = new RxNormProductSearch(fetcher as unknown as typeof fetch, 0);
+        const result = await search.search('BrAnD   X', options);
+        expect(result).toMatchObject({ display: discovered.display, rxcui: discovered.rxcui, din: discovered.din,
+            ingredientNames: discovered.ingredientNames, presentation: { routes: ['ORAL'], strength: '25 mg' }, lookupQuery: 'brand x' });
+        expect(await search.search('BRAND X', options)).toEqual(result);
+        expect(fetcher).toHaveBeenCalledTimes(1);
+        expect(await search.search('BRAND X', { ...options, release: '2026-11-02' })).toBeUndefined();
+        expect(fetcher).toHaveBeenCalledTimes(2);
+    });
+
+    test('a cold preview cannot decide the final DIN: commit confirms the same RxCUI and reads the returned presentation', async () => {
+        const get = { ...discovered, din: '00000010' };
+        const post = { ...discovered, din: '00000020' };
+        const fetcher = vi.fn(async (url: URL, init?: RequestInit) => {
+            const confirm = init?.method === 'POST';
+            expect(url.searchParams.get('rxcui')).toBe(confirm ? discovered.rxcui : null);
+            return new Response(JSON.stringify({ release: options.release, query: 'brand', status: 'selected',
+                regimenVerified: confirm, item: confirm ? post : get }));
+        });
+        const search = new RxNormProductSearch(fetcher as unknown as typeof fetch, 0);
+        expect(await search.search('brand', options)).toMatchObject({ din: get.din, lookupMode: 'catalog', regimenVerified: false });
+        expect(await search.search('brand', options, undefined, undefined, true, '999')).toBeUndefined();
+        expect(fetcher).toHaveBeenCalledTimes(1);
+        expect(await search.search('brand', options, undefined, undefined, true, get.rxcui)).toMatchObject({ din: post.din, regimenVerified: true });
+        expect(await search.search('brand', options, undefined, undefined, true, get.rxcui)).toMatchObject({ din: post.din, regimenVerified: true });
+        expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'POST', 'POST']);
+    });
+
+    test('a confirmed presentation cannot switch RxCUI or bind an ambiguous response', async () => {
+        for (const invalid of [{ item: { ...discovered, rxcui: '123' } }, { status: 'ambiguous', item: null }]) {
+            const fetcher = async (_url: URL, init?: RequestInit) => new Response(JSON.stringify({
+                release: options.release, query: 'brand', status: 'selected', regimenVerified: true,
+                ...(init?.method === 'POST' ? invalid : { item: discovered })
+            }));
+            const search = new RxNormProductSearch(fetcher as unknown as typeof fetch, 0);
+            expect(await search.search('brand', options, undefined, undefined, true)).toBeUndefined();
+        }
+    });
+
+    test('catalog results must match the request and identify one exact supported Canadian presentation', async () => {
+        for (const invalid of [
+            { query: 'different' }, { release: '2026-11-02' }, { status: 'ambiguous' }, { status: 'unsupported' },
+            { status: 'not-found' }, { item: [discovered, discovered] }, { item: { ...discovered, din: '4' } },
+            { item: { ...discovered, ingredientNames: [] } }, { item: { ...discovered, routes: 'ORAL' } }
+        ]) {
+            const search = new RxNormProductSearch(async () => new Response(JSON.stringify({
+                query: 'brand x', release: options.release, status: 'selected', regimenVerified: true, item: discovered, ...invalid
+            })), 0);
+            expect(await search.search('brand x', options)).toBeUndefined();
+        }
+    });
+
+    test('only a definitive unknown empty header can use a fallback preference', async () => {
+        const configured = { ...options, defaultProducts: { Aspirin: defaultProducts.Aspirin } };
+        for (const status of ['selected', 'not-found', 'ambiguous', 'unsupported', 'unknown']) {
+            const fetcher = vi.fn(async (url: URL) => url.pathname === '/default-product' ? discovery('brand', status) : response());
+            const search = new RxNormProductSearch(fetcher as unknown as typeof fetch, 0);
+            const header = await search.search('', configured, undefined, 'Brand');
+            expect(fetcher).toHaveBeenCalledTimes(status === 'not-found' ? 2 : 1);
+            expect(header?.din).toBe(status === 'selected' ? discovered.din : status === 'not-found' ? '00012346' : undefined);
+            const typed = await search.search('brand', configured);
+            expect(typed?.din).toBe(status === 'selected' ? discovered.din : undefined);
+        }
+    });
+
     test('cancellation during debounce prevents the HTTP call', async () => {
         const fetcher = vi.fn(async () => response());
         const source = new CancellationTokenSource();
@@ -103,7 +178,8 @@ describe('local RxNorm product search', () => {
     });
 });
 
-async function complete(marked: string, mock = async () => response(), settings: RxNormSearchOptions = options) {
+async function complete(marked: string, mock: (url: URL) => Promise<Response> = async url =>
+    url.pathname === '/default-product' ? discovery(url.searchParams.get('q')!, 'not-found') : response(), settings: RxNormSearchOptions = options) {
     vi.stubGlobal('fetch', mock);
     const offset = marked.indexOf('|');
     const text = marked.slice(0, offset) + marked.slice(offset + 1);
@@ -149,6 +225,17 @@ describe('product completion transactions', () => {
         expect(parsed.parseResult.value.medication[0]).toMatchObject({ name: alias, rxcui: '900001', productName: product.display });
         expect(result.item?.command?.arguments?.[0]).toMatchObject({ alias, display: product.display, din: '00012346' });
     });
+
+    test.each(['tyl|', 'Medication tyle|', 'Medication tyl|:', 'Medication tyle:|', 'Medication Draft: tyle|'])(
+        'discovers a new substance without a configured product for %s', async draft => {
+            const result = await complete(draft, async url => discovery(url.searchParams.get('q')!), { ...options, defaultProducts: {} });
+            expect(result.item?.data?.lookupQuery).toMatch(/^tyl/);
+            expect(result.item?.data?.selectionReason).toBe('Synthetic catalog selection rule.');
+            const after = apply(result.item!, result.document);
+            expect(after).toContain('Medication synthetic_ingredient:');
+            expect(after).toContain('900018 2026-10-05 00012348');
+        }
+    );
 
     test('a single default can be applied at an empty colon without losing CRLF or user indentation', async () => {
         const result = await complete('Patient A: age 42, condition Demo\r\n  Medication Morning:   |',

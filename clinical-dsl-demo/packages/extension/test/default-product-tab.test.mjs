@@ -13,6 +13,7 @@ const bundle = (await build({
     stdin: { contents: `
         export { registerDefaultProductTab } from './packages/extension/src/extension/default-product-tab.ts';
         export { productTargetAt, parseClinicalDocumentResult } from './packages/extension/src/extension/context-help.ts';
+        export { productLookupTarget } from './packages/language/src/rxnorm-product-search.ts';
         export { productCompletion } from './packages/language/src/rxnorm-product-completion.ts';
     `, resolveDir: root }, alias: { 'clinical-dsl-language': root + 'packages/language/src/index.ts' },
     platform: 'node', format: 'cjs', bundle: true, write: false, external: ['vscode']
@@ -27,11 +28,15 @@ function setup(input, overrides = {}, selectedProduct = product) {
     const uri = 'file:///workspace/order.clinical';
     let doc = TextDocument.create(uri, 'clinical-dsl', 1, input);
     const registered = new Map(), calls = [], batches = [], notices = [], requests = [];
-    const settings = { release, searchUrl: 'http://127.0.0.1:8765', ...overrides };
+    const settings = { defaultProducts: {}, release, searchUrl: 'http://127.0.0.1:8765', ...overrides };
     const document = { uri: { toString: () => uri }, languageId: 'clinical-dsl',
         get version() { return doc.version; }, getText: () => doc.getText(), offsetAt: pos => doc.offsetAt(pos),
         lineAt: line => ({ text: doc.getText().split('\n')[line] }) };
-    function replaceText(text) { doc = TextDocument.create(uri, 'clinical-dsl', doc.version + 1, text); }
+    let notifyChange;
+    function replaceText(text) {
+        doc = TextDocument.create(uri, 'clinical-dsl', doc.version + 1, text);
+        notifyChange?.({ document });
+    }
     const pos = { ...doc.positionAt(input.length), isEqual(p) { return this.line === p.line && this.character === p.character; } };
     const selection = { active: pos, isEmpty: true };
     const editor = { document, selection, selections: [selection], async edit(callback) {
@@ -43,6 +48,7 @@ function setup(input, overrides = {}, selectedProduct = product) {
     } };
     const ignore = () => ({ dispose() {} });
     const vscode = {
+        CancellationTokenSource: class { token = { isCancellationRequested: false }; cancel() { this.token.isCancellationRequested = true; } dispose() {} },
         Range: class { constructor(l, c, el, ec) { this.start = { line: l, character: c }; this.end = { line: el, character: ec }; } },
         commands: {
             executeCommand: async (...args) => { calls.push(args); },
@@ -50,7 +56,7 @@ function setup(input, overrides = {}, selectedProduct = product) {
         },
         window: { activeTextEditor: editor, onDidChangeActiveTextEditor: ignore, onDidChangeTextEditorSelection: ignore,
             showWarningMessage: message => notices.push(message), showQuickPick() { assert.fail('no product picker expected'); } },
-        workspace: { isTrusted: true, onDidChangeTextDocument: ignore, onDidChangeConfiguration: ignore,
+        workspace: { isTrusted: true, onDidChangeTextDocument: cb => { notifyChange = cb; return ignore(); }, onDidChangeConfiguration: ignore,
             getConfiguration: () => ({ get: (key, fallback) => settings[key] ?? fallback }) }
     };
     const module = { exports: {} };
@@ -58,22 +64,25 @@ function setup(input, overrides = {}, selectedProduct = product) {
         setTimeout, clearTimeout, require: id => id === 'vscode' ? vscode : require(id) });
     const api = module.exports;
     let beforeReply;
-    api.registerDefaultProductTab({ subscriptions: [] }, async params => {
+    const previewLookup = api.registerDefaultProductTab({ subscriptions: [] }, async (params, token) => {
         requests.push(params);
         const target = api.productTargetAt(doc.getText(), doc.offsetAt(params.position));
         assert.ok(target);
-        const item = api.productCompletion({ textDocument: doc, parseResult: api.parseClinicalDocumentResult(doc.getText()) },
-            target, selectedProduct, doc.getText().slice(target.start, doc.offsetAt(params.position)));
-        beforeReply?.(item);
+        const prefix = doc.getText().slice(target.start, doc.offsetAt(params.position));
+        const intent = api.productLookupTarget(prefix, settings.defaultProducts, target.kind === 'empty' ? target.medication.name : undefined);
+        const item = selectedProduct && api.productCompletion({ textDocument: doc, parseResult: api.parseClinicalDocumentResult(doc.getText()) },
+            target, { ...selectedProduct, lookupQuery: intent.query }, prefix);
+        await beforeReply?.(item, params, token);
         return item;
     });
     return { document, patches: batches, calls, notices, requests, settings, editor, replaceText,
         eligible: calls.some(([cmd, , value]) => cmd === 'setContext' && value === true),
+        peek: (commit = false, expectedRxcui) => previewLookup({ textDocument: { uri }, version: doc.version, position: { line: pos.line, character: pos.character }, commit, expectedRxcui }),
         onReply(cb) { beforeReply = cb; }, press: () => registered.get(apply)() };
 }
 
 test('direct Tab handles an empty or typed Medication and a standalone prefix without a product picker', async () => {
-    for (const input of ['Medication Morning: ', 'Medication Morning: TyLe', 'tyle', 'Medication tyle', 'Medication morning\t  : tyle']) {
+    for (const input of ['Medication acetaminophen: ', 'Medication Morning: TyLe', 'tyl', 'tyle', 'Medication tyle', 'Medication morning\t  : tyle']) {
         const h = setup(input);
         assert.ok(h.eligible, input);
         await h.press();
@@ -101,7 +110,7 @@ test('a recognized ingredient header verifies its own default before Tab applies
 
 test('Tab outside a product target and ambiguous configured prefixes retain native indentation', async () => {
     const defaults = { Tylenol: product, TylenolOther: { rxcui: '9', din: '00000009' } };
-    for (const input of ['tyle', 'Medication Morning: ', 'Patient Person: age 30', 'Medication M: dose 2mg', '// tyle']) {
+    for (const input of ['tyle', 'Patient Person: age 30', 'Medication M: dose 2mg', '// tyle']) {
         const h = setup(input, { defaultProducts: defaults });
         assert.equal(h.eligible, false, input);
         await h.press(); // context key may briefly lag a cursor change
@@ -127,12 +136,35 @@ test('late replies after a document, cursor, release, backend or configured defa
 
 test('a mismatched server identity or release cannot trigger the acceptance command', async () => {
     for (const mismatch of [{ din: '00000007' }, { release: '2026-11-02' }, { rxcui: '7' }]) {
-        const h = setup('Medication Morning: tyle');
+        const h = setup('Medication Morning: tyle', { defaultProducts: { Tylenol: product } });
         h.onReply(item => Object.assign(item.command.arguments[0], mismatch));
         await h.press();
         assert.equal(h.patches.length, 0);
         assert.ok(h.calls.every(([cmd]) => cmd !== after));
     }
+});
+
+test('immediate Tab resolves an unconfigured substance and falls back to indentation on a catalog miss', async () => {
+    const drug = { ...product, name: 'Ibuprofen', display: 'Synthetic ibuprofen product', rxcui: '900007', din: '00000007', ingredientNames: ['ibuprofen'] };
+    for (const input of ['ibu', 'Medication morning: ibu']) {
+        const h = setup(input, {}, drug);
+        await h.press();
+        assert.equal(h.document.getText().split('\n')[1], 'Medication ibuprofen:');
+        assert.equal(h.calls.find(([cmd]) => cmd === after)[1].din, drug.din);
+    }
+    const unknown = setup('nonesuch', {}, null);
+    await unknown.press();
+    assert.equal(unknown.patches.length, 0);
+    assert.equal(unknown.calls.at(-1)[0], 'tab');
+    assert.equal(unknown.calls.filter(([cmd]) => cmd === 'setContext').at(-1)[2], false);
+    await unknown.press();
+    assert.equal(unknown.requests.length, 1);
+    assert.equal(unknown.calls.at(-1)[0], 'tab');
+    const stale = setup('ibu', {}, drug);
+    stale.onReply(item => { item.data.lookupQuery = 'tyl'; });
+    await stale.press();
+    assert.equal(stale.patches.length, 0);
+    assert.equal(stale.calls.at(-1)[0], 'tab');
 });
 
 test('the packaged extension reserves Tab only at supported product targets and still contributes ? help', async () => {
@@ -143,4 +175,56 @@ test('the packaged extension reserves Tab only at supported product targets and 
     for (const guard of ['editorTextFocus', 'editorLangId == clinical-dsl', 'clinicalDsl.canApplyDefaultProduct',
         '!editorReadonly', '!editorTabMovesFocus', '!inSnippetMode']) assert.ok(tab.when.includes(guard), guard);
     assert.ok(keys.some(k => k.key === 'shift+/' && k.command === 'clinical-dsl.contextHelp'));
+});
+
+test('Tab shares an in-flight final lookup with a cold preview and only writes its confirmed DIN', async () => {
+    const h = setup('tyl');
+    let finish;
+    const waiting = new Promise(resolve => { finish = resolve; });
+    const finalDin = '00987654';
+    h.onReply(async (item, params) => {
+        item.data.lookupMode = 'catalog';
+        item.data.regimenVerified = params.commit;
+        if (params.commit) {
+            assert.equal(params.expectedRxcui, product.rxcui);
+            item.textEdit.newText = item.textEdit.newText.replace(product.din, finalDin);
+            item.command.arguments[0].din = finalDin;
+            await waiting;
+        }
+    });
+    await h.peek();
+    const confirmation = h.peek(true, product.rxcui);
+    const accept = h.press();
+    const secondPress = h.press();
+    finish();
+    await Promise.all([confirmation, accept, secondPress]);
+    assert.deepEqual(h.requests.map(r => r.commit), [false, true]);
+    assert.equal(h.patches.length, 1);
+    assert.ok(h.document.getText().includes(finalDin));
+    assert.equal(h.calls.find(([cmd]) => cmd === after)[1].din, finalDin);
+});
+
+test('a catalog cannot silently replace a fully previewed Canadian product on Tab', async () => {
+    const h = setup('tyle');
+    h.onReply((item, params) => {
+        item.data.regimenVerified = true;
+        if (params.commit) item.command.arguments[0].din = '00987654';
+    });
+    await h.peek();
+    await h.press();
+    assert.equal(h.patches.length, 0);
+    assert.match(h.notices[0], /catalog product changed/);
+});
+
+test('moving to a new document revision cancels the background catalog request', async () => {
+    const h = setup('ibu');
+    let release, token;
+    h.onReply((_item, _params, cancellation) => { token = cancellation; return new Promise(resolve => { release = resolve; }); });
+    const pending = h.peek();
+    assert.equal(token.isCancellationRequested, false);
+    h.replaceText('aspi');
+    assert.equal(token.isCancellationRequested, true);
+    release();
+    await pending;
+    assert.equal(h.patches.length, 0);
 });

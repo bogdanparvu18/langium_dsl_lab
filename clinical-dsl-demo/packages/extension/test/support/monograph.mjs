@@ -30,6 +30,11 @@ export async function harness(t, options = {}) {
                 payload = { schemaVersion: '1', release, query: url.searchParams.get('q'), hasMore: false,
                     items: [{ ...bound, tty: 'SCD' }] };
                 break;
+            case '/default-product':
+                payload = options.discover
+                    ? options.discover(url.searchParams.get('q'), req.method)
+                    : { release, query: url.searchParams.get('q'), status: 'not-found' };
+                break;
             case '/canadian-products': payload = options.candidates ?? candidates; break;
             case '/monograph': {
                 options.duringPost?.({ edit, document });
