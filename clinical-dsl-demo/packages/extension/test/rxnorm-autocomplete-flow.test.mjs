@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
-import { harness as monographEditor } from './support/monograph.mjs';
+import { harness as monographEditor, items as presentations, bound } from './support/monograph.mjs';
 import { createMessageConnection, IPCMessageReader, IPCMessageWriter } from 'vscode-languageserver/node';
 
 // Synthetic catalog data: these identifiers are test fixtures, not RxNorm claims.
@@ -16,10 +16,10 @@ const product = { rxcui: '900001', display: 'aspirin 81 MG Oral Tablet [Syntheti
 const din = '00012346';
 const visibleBinding = { rxcui: product.rxcui, display: product.display, release };
 const defaults = { aspirin: { rxcui: product.rxcui, din } };
-function candidateResponse(p = product) {
+function candidateResponse(p = product, ingredient = 'aspirin') {
     return { release, rxcui: p.rxcui, rxnormDisplay: p.display, items: [
         { din: '00012345', drugCode: 1, brandName: 'Synthetic other DIN', ingredients: ['Fixture 81 MG'], forms: ['TABLET'], routes: ['ORAL'], strength: '81 mg' },
-        { din, drugCode: 2, brandName: 'Synthetic matching DIN', ingredients: ['Fixture 81 MG'], forms: ['TABLET'], routes: ['ORAL'], strength: '81 mg' }
+        { din, drugCode: 2, brandName: 'Synthetic matching DIN', ingredientNames: [ingredient], ingredients: ['Fixture 81 MG'], forms: ['TABLET'], routes: ['ORAL'], strength: '81 mg' }
     ] };
 }
 function medicationLine(text) {
@@ -143,34 +143,42 @@ test('typing only a product prefix on a new line can create a medication', { tim
     const server = await languageServer(t, backend.url);
     const uri = 'file:///rxnorm-flow/bare-new.clinical';
     const before = 'Patient Alice: age 45, condition Fever\n';
-    const after = '\nPlan P: for Alice prescribe Med1';
+    const after = '\nPlan P: for Alice prescribe aspirin';
     await server.update(uri, before + 'a' + after);
     const initial = await server.complete(uri, before + 'a' + after, before.length + 1);
     assert.equal(initial?.isIncomplete, true);
     assert.equal(backend.requests.length, 0);
-    const text = before + 'aSpI' + after;
+    const text = before + 'aS' + after;
     await server.update(uri, text, 2);
-    const item = selected(await server.complete(uri, text, before.length + 4, 3));
+    const item = selected(await server.complete(uri, text, before.length + 2, 3));
     assert.equal(backend.requests[0].pathname, '/canadian-products');
     assert.equal(backend.requests[0].searchParams.get('rxcui'), product.rxcui);
-    assert.deepEqual(item.command.arguments, [{ uri, alias: 'Med1', rxcui: product.rxcui, display: product.display, release, din }]);
+    assert.deepEqual(item.command.arguments, [{ uri, alias: 'aspirin', rxcui: product.rxcui, display: product.display, release, din }]);
     const completed = applyCompletion(text, item);
-    assertCompact(completed, 'Med1');
-    assert.equal(medicationLine(completed).trim(), 'Medication Med1:');
+    assertCompact(completed, 'aspirin');
+    assert.equal(medicationLine(completed).trim(), 'Medication aspirin:');
     assert.ok(completed.startsWith(before) && completed.endsWith(after));
 });
 
 test('the configured DIN fills four editable fields without a picker and the plan survives reopening', { timeout: 15000 }, async t => {
-    const editor = await monographEditor(t, { info: { regimenSuggestions: [{ dose: '20 mg', frequency: 'q4-6h PRN',
-        page: 16, context: 'Synthetic adult dosage section', evidence: 'Fixture regimen for the selected strength.' }] },
-        noticeAction: () => undefined });
-    const lsp = await languageServer(t, editor.origin, undefined, { example: { rxcui: '900001', din } }, true);
-    const draft = 'Medication MorningMedication: eXam';
+    // The fictional catalog and PDF response exercise the exact four-field rendering.
+    const display = 'aspirin 500 MG Oral Tablet';
+    const editor = await monographEditor(t, {
+        candidates: { release, rxcui: bound.rxcui, rxnormDisplay: display, items: presentations.map(p => ({
+            ...p, strength: '500 mg', ingredients: ['ACETYLSALICYLIC ACID 500 MG'], ingredientNames: ['aspirin']
+        })) },
+        info: { regimenSuggestions: [{ dose: '500 mg', frequency: 'q4-6h PRN', page: 16,
+            context: 'Synthetic adult dosage section', evidence: 'Fixture regimen for the selected strength.' }] },
+        noticeAction: () => undefined
+    });
+    const lsp = await languageServer(t, editor.origin, undefined, { aspirin: { rxcui: '900001', din } }, true);
+    const draft = 'Patient Alice: age 45, condition Fever\nMedication Dimineata: aSp\nPlan P: prescribe Dimineata for Alice\nshow P';
+    const cursor = draft.indexOf('aSp') + 3;
     await lsp.update(editor.uri, draft);
-    const menu = await lsp.complete(editor.uri, draft);
+    const menu = await lsp.complete(editor.uri, draft, cursor);
     assert.ok(!menu?.items?.some(item => item.command?.command === 'clinical-dsl.monograph.afterAcceptance'));
-    assert.equal(await lsp.defaultAt(editor.uri, draft, 0), null, 'Ignore a Tab request from an older editor version');
-    const item = await lsp.defaultAt(editor.uri, draft, 1);
+    assert.equal(await lsp.defaultAt(editor.uri, draft, 0, cursor), null, 'Ignore a Tab request from an older editor version');
+    const item = await lsp.defaultAt(editor.uri, draft, 1, cursor);
     assert.equal(item?.command?.command, 'clinical-dsl.monograph.afterAcceptance');
     const accepted = applyCompletion(draft, item);
     editor.edit(accepted);
@@ -180,15 +188,16 @@ test('the configured DIN fills four editable fields without a picker and the pla
     assert.equal(confirmed.length, 1);
     assert.equal(confirmed[0].query.din, din);
     const filled = editor.document.getText();
-    assertCompact(filled, 'MorningMedication', { rxcui: '900001', display: 'Example 20 MG Oral Tablet' });
-    assert.equal(medicationLine(filled), 'Medication MorningMedication: dose 20 mg route PO frequency 4-6H PRN strength 20 mg');
-    const plan = `Patient Alice: age 45, condition Fever\n${filled}\nPlan P: prescribe MorningMedication for Alice\nshow P`;
-    const changed = plan.replace('dose 20 mg', 'dose 10 mg').replace('frequency 4-6H PRN', 'frequency 6H PRN');
+    assertCompact(filled, 'aspirin', { rxcui: '900001', display });
+    assert.equal(medicationLine(filled), 'Medication aspirin: dose 500 mg route PO frequency 4-6H PRN strength 500 mg');
+    assert.match(filled, /Plan P: prescribe aspirin for Alice/);
+    assert.doesNotMatch(filled, /Dimineata/);
+    const changed = filled.replace('dose 500 mg', 'dose 10 mg').replace('frequency 4-6H PRN', 'frequency 6H PRN');
     await lsp.update(editor.uri, changed, 2);
     const parsed = JSON.parse((await lsp.preview(editor.uri, 2)).items[0].json).medication;
     assert.deepEqual(parsed.dose, { amount: 10, unit: 'mg' });
     assert.equal(parsed.frequency, 'Q6H PRN');
-    assert.equal(parsed.productStrength, '20 mg');
+    assert.equal(parsed.productStrength, '500 mg');
     assert.equal(parsed.route, 'PO');
     assert.equal(parsed.productBinding.rxcui, '900001');
     await lsp.connection.sendNotification('textDocument/didClose', { textDocument: { uri: editor.uri } });
@@ -212,7 +221,7 @@ test('an unmatched prefix and ambiguous configured keys offer no arbitrary produ
 
 test('a bare prefix in a bound Medication updates the selected name and ID and retains its Plan', { timeout: 15000 }, async t => {
     const met = { ...product, display: 'Metformin fixture tablet', rxcui: '900003' };
-    const backend = await catalog(t, () => candidateResponse(met));
+    const backend = await catalog(t, () => candidateResponse(met, 'metformin'));
     const server = await languageServer(t, backend.url, undefined, { Metformin: { rxcui: met.rxcui, din } });
     const uri = 'file:///rxnorm-flow/bare-reselection.clinical';
     const text = 'Patient Alice: age 45, condition Fever\n' +
@@ -224,14 +233,15 @@ test('a bare prefix in a bound Medication updates the selected name and ID and r
     const item = selected(result);
     assert.equal(backend.requests[0].searchParams.get('rxcui'), met.rxcui);
     const changed = applyCompletion(text, item);
-    assert.doesNotMatch(medicationLine(changed), /rxnormRelease|900002|Old label|mEtFormin/i);
+    assert.doesNotMatch(medicationLine(changed), /rxnormRelease|900002|Old label|MorningMedication/i);
     assert.ok(changed.includes('/* keep */'));
-    assertCompact(changed, 'MorningMedication', met);
+    assertCompact(changed, 'metformin', met);
+    assert.match(changed, /Plan P: prescribe metformin for Alice/);
     await server.update(uri, changed, 2);
     const preview = await server.preview(uri, 2);
     assert.equal(preview.items[0].error, undefined);
     const medication = JSON.parse(preview.items[0].json).medication;
-    assert.equal(medication.name, 'MorningMedication');
+    assert.equal(medication.name, 'metformin');
     assert.deepEqual(medication.productBinding, { display: met.display, rxcui: met.rxcui, release });
     assert.deepEqual(medication.dose, { amount: 10, unit: 'mg' });
     assert.equal(medication.route, 'PO');
@@ -264,7 +274,7 @@ test('typing a prefix, accepting its edits and reopening preserves exact product
     assert.deepEqual([...backend.requests[0].searchParams.keys()].sort(), ['release', 'rxcui'].sort());
 });
 
-test('selecting another product preserves the existing alias, Plan references and administration fields', { timeout: 15000 }, async t => {
+test('applying a new product renames the declaration and its Plan reference while retaining administration fields', { timeout: 15000 }, async t => {
     const backend = await catalog(t);
     const server = await languageServer(t, backend.url);
     const uri = 'file:///rxnorm-flow/reselect.clinical';
@@ -272,16 +282,16 @@ test('selecting another product preserves the existing alias, Plan references an
     await server.update(uri, text);
     const cursor = text.indexOf('aspiAlias') + 4;
     const changed = applyCompletion(text, selected(await server.complete(uri, text, cursor)));
-    assert.match(changed, /Medication aspiAlias:/);
-    assert.match(changed, /prescribe aspiAlias/);
-    assertCompact(changed, 'aspiAlias');
+    assert.match(changed, /Medication aspirin:/);
+    assert.match(changed, /prescribe aspirin/);
+    assertCompact(changed, 'aspirin');
     assert.doesNotMatch(changed, /\brxnormRelease\b|2025-01-01/i);
     assert.ok(changed.includes('/* keep this note */'));
     await server.update(uri, changed, 2);
     const preview = await server.preview(uri, 2);
     assert.equal(preview.items[0].error, undefined);
     const medication = JSON.parse(preview.items[0].json).medication;
-    assert.equal(medication.name, 'aspiAlias');
+    assert.equal(medication.name, 'aspirin');
     assert.deepEqual(medication.productBinding, visibleBinding);
     assert.deepEqual(medication.dose, { amount: 10, unit: 'mg' });
     assert.equal(medication.route, 'PO');
@@ -295,19 +305,19 @@ test('product search inside the RxCUI field works for an arbitrary existing alia
     const draft = 'Medication MorningMedication: rxcui "aspi"';
     await server.update(uri, draft);
     const item = selected(await server.complete(uri, draft, draft.indexOf('aspi') + 4));
-    assertCompact(applyCompletion(draft, item), 'MorningMedication');
+    assertCompact(applyCompletion(draft, item), 'aspirin');
     const text = `Patient Alice: age 45, condition Fever\nMedication MorningMed: dose 10mg rxcui "aspi" product "Old catalog label" route PO frequency BID\nPlan DemoPlan: prescribe MorningMed for Alice\nshow DemoPlan`;
     await server.update(uri, text, 2);
     const changed = applyCompletion(text, selected(await server.complete(uri, text, text.indexOf('aspi') + 4)));
-    assert.match(changed, /Medication MorningMed:/);
-    assert.match(changed, /prescribe MorningMed/);
+    assert.match(changed, /Medication aspirin:/);
+    assert.match(changed, /prescribe aspirin/);
     assert.doesNotMatch(changed, /Old catalog label|\brxnormRelease\b/i);
-    assertCompact(changed, 'MorningMed');
+    assertCompact(changed, 'aspirin');
     await server.update(uri, changed, 3);
     const preview = await server.preview(uri, 3);
     assert.equal(preview.items[0].error, undefined);
     const medication = JSON.parse(preview.items[0].json).medication;
-    assert.equal(medication.name, 'MorningMed');
+    assert.equal(medication.name, 'aspirin');
     assert.deepEqual(medication.productBinding, visibleBinding);
     assert.deepEqual(medication.dose, { amount: 10, unit: 'mg' });
 });
@@ -369,7 +379,7 @@ test('a configured brand prefix can match a default whose official display start
     await server.update(uri, text);
     const item = selected(await server.complete(uri, text));
     assert.match(item.filterText ?? item.label, /^aspi/i);
-    assertCompact(applyCompletion(text, item), 'Med1', synonymProduct);
+    assertCompact(applyCompletion(text, item), 'aspirin', synonymProduct);
 });
 
 test('autocomplete honors document-scoped RxNorm settings from the language client', { timeout: 10000 }, async t => {

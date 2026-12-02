@@ -84,17 +84,22 @@
                 "clinicalDsl.rxnorm.defaultProducts": {
                     "type": "object",
                     "scope": "resource",
-                    "default": { "Tylenol": { "rxcui": "209459", "din": "00559407" } },
+                    "default": {
+                        "Tylenol": { "rxcui": "209459", "din": "00559407", "substances": ["acetaminophen"], "default": true },
+                        "aspirin": { "rxcui": "198471", "din": "02150336", "substances": ["aspirin"] }
+                    },
                     "additionalProperties": {
                         "type": "object",
                         "required": ["rxcui", "din"],
                         "additionalProperties": false,
                         "properties": {
                             "rxcui": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
-                            "din": { "type": "string", "pattern": "^[0-9]{8}$" }
+                            "din": { "type": "string", "pattern": "^[0-9]{8}$" },
+                            "substances": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "minLength": 1 }, "description": "Canonical RxNorm active ingredient names used for prefix completion. The local service verifies these names against the selected product." },
+                            "default": { "type": "boolean", "description": "Use this presentation on an empty Medication declaration when multiple shortcuts are configured." }
                         }
                     },
-                    "description": "Preferred product by medication shortcut. A unique prefix uses its exact RxCUI and Canadian DIN from the local catalogs."
+                    "description": "Preferred products by substance or brand shortcut. Type at least two characters of a shortcut or configured substance to apply its exact RxCUI and Canadian DIN."
                 },
                 "clinicalDsl.rxnorm.searchUrl": {
                     "type": "string",

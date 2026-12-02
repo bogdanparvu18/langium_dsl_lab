@@ -21,9 +21,9 @@ const bundle = (await build({
 const apply = 'clinical-dsl.product.applyDefault';
 const after = 'clinical-dsl.monograph.afterAcceptance';
 const release = '2026-10-05';
-const product = { name: 'Tylenol', rxcui: '209459', din: '00559407', display: 'Example Canadian product', release };
+const product = { name: 'Tylenol', ingredientNames: ['acetaminophen'], rxcui: '209459', din: '00559407', display: 'Example Canadian product', release };
 
-function setup(input, overrides = {}) {
+function setup(input, overrides = {}, selectedProduct = product) {
     const uri = 'file:///workspace/order.clinical';
     let doc = TextDocument.create(uri, 'clinical-dsl', 1, input);
     const registered = new Map(), calls = [], batches = [], notices = [], requests = [];
@@ -63,7 +63,7 @@ function setup(input, overrides = {}) {
         const target = api.productTargetAt(doc.getText(), doc.offsetAt(params.position));
         assert.ok(target);
         const item = api.productCompletion({ textDocument: doc, parseResult: api.parseClinicalDocumentResult(doc.getText()) },
-            target, product, doc.getText().slice(target.start, doc.offsetAt(params.position)));
+            target, selectedProduct, doc.getText().slice(target.start, doc.offsetAt(params.position)));
         beforeReply?.(item);
         return item;
     });
@@ -73,7 +73,7 @@ function setup(input, overrides = {}) {
 }
 
 test('direct Tab handles an empty or typed Medication and a standalone prefix without a product picker', async () => {
-    for (const [input, alias] of [['Medication Morning: ', 'Morning'], ['Medication Morning: TyLe', 'Morning'], ['tyle', 'Med1'], ['Medication tyle', 'Med1']]) {
+    for (const input of ['Medication Morning: ', 'Medication Morning: TyLe', 'tyle', 'Medication tyle', 'Medication morning\t  : tyle']) {
         const h = setup(input);
         assert.ok(h.eligible, input);
         await h.press();
@@ -81,12 +81,22 @@ test('direct Tab handles an empty or typed Medication and a standalone prefix wi
         assert.equal(h.requests[0].version, 1);
         const [marker, order] = h.document.getText().split('\n');
         assert.match(marker, /@rxnorm .* 209459 2026-10-05 00559407 /);
-        assert.equal(order, `Medication ${alias}:`);
+        assert.equal(order, 'Medication acetaminophen:');
         const accepted = h.calls.filter(([cmd]) => cmd === after);
         assert.equal(accepted.length, 1);
         assert.equal(accepted[0][1].din, product.din);
-        assert.equal(accepted[0][1].alias, alias);
+        assert.equal(accepted[0][1].alias, 'acetaminophen');
     }
+});
+
+test('a recognized ingredient header verifies its own default before Tab applies the order', async () => {
+    const aspirin = { name: 'aspirin', ingredientNames: ['aspirin'], rxcui: '198471', din: '02150336', display: 'Aspirin fixture', release };
+    const h = setup('Medication aspirin:', {}, aspirin);
+    assert.ok(h.eligible);
+    await h.press();
+    assert.equal(h.patches.length, 1);
+    assert.equal(h.calls.find(([cmd]) => cmd === after)[1].rxcui, aspirin.rxcui);
+    assert.equal(h.document.getText().split('\n')[1], 'Medication aspirin:');
 });
 
 test('Tab outside a product target and ambiguous configured prefixes retain native indentation', async () => {

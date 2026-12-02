@@ -9,7 +9,7 @@ import {
 
 import { DEMO_AMOUNT_OPTIONS } from './clinical-dsl-presets.js';
 import { isMedication, isPlan } from './generated/ast.js';
-import { CancellationTokenSource, CompletionItemKind, type CancellationToken, type CompletionItem, type CompletionParams, type CompletionList, type Connection, type InitializeParams } from 'vscode-languageserver';
+import { CancellationTokenSource, CompletionItemKind, LSPErrorCodes, ResponseError, type CancellationToken, type CompletionItem, type CompletionParams, type CompletionList, type Connection, type InitializeParams } from 'vscode-languageserver';
 import { RxNormProductSearch, searchOptions } from './rxnorm-product-search.js';
 import { productCompletion } from './rxnorm-product-completion.js';
 import { findProductTarget } from './rxnorm-completion-target.js';
@@ -30,6 +30,8 @@ export class ClinicalDslCompletionProvider extends DefaultCompletionProvider {
     private readonly parsers: LangiumServices['parser'];
     private readonly connection?: Connection;
     private readonly documents;
+    private readonly references;
+    private readonly index;
     private rxnormOptions: unknown;
     private resourceConfiguration = false;
     private defaultOnTab = false;
@@ -43,6 +45,8 @@ export class ClinicalDslCompletionProvider extends DefaultCompletionProvider {
         this.parsers = services.parser;
         this.connection = services.shared.lsp.Connection;
         this.documents = services.shared.workspace.LangiumDocuments;
+        this.references = services.references.References;
+        this.index = services.shared.workspace.IndexManager;
         this.connection?.onNotification('clinical-dsl/configureRxNormSearch', options => this.configureRxNorm(options));
         this.connection?.onRequest('clinical-dsl/defaultProductAt', async (params: CompletionParams & { version: number }, token) => {
             if (!this.defaultOnTab || !params?.textDocument?.uri || !params.position) return null;
@@ -52,6 +56,11 @@ export class ClinicalDslCompletionProvider extends DefaultCompletionProvider {
                 const doc = this.documents.getDocument(uri);
                 if (!doc || doc.textDocument.version !== params.version || token.isCancellationRequested) return null;
                 const result = await this.getProductCompletion(doc, params, token);
+                if (result?.externalReference) {
+                    throw new ResponseError(LSPErrorCodes.RequestFailed,
+                        'Another file prescribes this Medication. Rename it across the workspace before applying a different substance.',
+                        { reason: 'externalMedicationReferences' });
+                }
                 return result?.item ?? null;
             });
         });
@@ -88,7 +97,7 @@ export class ClinicalDslCompletionProvider extends DefaultCompletionProvider {
     }
 
     private async getProductCompletion(document: LangiumDocument, params: CompletionParams, cancelToken?: CancellationToken)
-        : Promise<{ item?: CompletionItem; empty?: boolean } | undefined> {
+        : Promise<{ item?: CompletionItem; empty?: boolean; externalReference?: boolean } | undefined> {
         const uri = document.uri.toString();
         const request = ++this.sequence;
         const epoch = this.configurationEpoch;
@@ -136,9 +145,20 @@ export class ClinicalDslCompletionProvider extends DefaultCompletionProvider {
             }
             const options = searchOptions(configured);
             if (!options || !current()) return result;
-            const product = await this.productSearch.search(prefix, options, cancellation.token);
+            const product = await this.productSearch.search(prefix, options, cancellation.token, target.kind === 'empty' ? target.medication.name : undefined);
             if (!current()) return undefined;
-            const item = product && productCompletion(document, target, product, prefix);
+            if (!product) return result;
+            const globalNames = this.index.allElements('Medication').filter(e => e.documentUri.toString() !== uri).map(e => e.name);
+            const item = productCompletion(document, target, product, prefix, globalNames);
+            const alias: string | undefined = item?.command?.arguments?.[0]?.alias;
+            if (alias && target.kind !== 'standalone' && alias.toLowerCase() !== target.medication.name.toLowerCase()) {
+                // A completion transaction can edit exactly one document. Never leave another Plan pointing at the old name.
+                const original = AstUtils.streamContents(document.parseResult.value).filter(isMedication)
+                    .find(med => med.$cstNode?.offset === target.medication.$cstNode?.offset);
+                if (original && this.references.findReferences(original, {}).some(ref => ref.sourceUri.toString() !== uri)) {
+                    return { externalReference: true };
+                }
+            }
             if (!item) return result;
             return { item, empty: target.kind === 'empty' };
         } finally {

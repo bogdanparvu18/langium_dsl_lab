@@ -2,27 +2,56 @@ import type { CancellationToken } from 'vscode-languageserver';
 
 export interface RxNormSearchOptions { enabled: boolean; url: string; release: string; defaultProducts?: unknown }
 type ProductId = { rxcui: string; din: string };
-export interface RxNormProduct extends ProductId { name: string; display: string; release: string }
-
-const tylenolDefault = { Tylenol: { rxcui: '209459', din: '00559407' } };
-
-function matchesId(value: unknown): value is ProductId {
-    if (!value || typeof value !== 'object') return false;
-    const id = value as Partial<ProductId>;
-    return typeof id.rxcui === 'string' && /^[1-9][0-9]{0,19}$/.test(id.rxcui) &&
-        typeof id.din === 'string' && /^[0-9]{8}$/.test(id.din);
+interface ProductPreference extends ProductId { substances?: string[]; default?: boolean }
+interface Presentation { routes: string[]; strength?: string }
+export interface RxNormProduct extends ProductId {
+    name: string; display: string; release: string; ingredientNames: string[]; presentation?: Presentation
 }
 
-export function matchDefaultProduct(prefix: string, configured: unknown = tylenolDefault) {
+const bundledProducts = {
+    Tylenol: { rxcui: '209459', din: '00559407', substances: ['acetaminophen'], default: true },
+    aspirin: { rxcui: '198471', din: '02150336', substances: ['aspirin'] }
+};
+
+const normalize = (text: string) => text.normalize('NFKC').trim().toLowerCase();
+
+function validNames(value: unknown): value is string[] {
+    return Array.isArray(value) && value.length > 0 && value.every(name =>
+        typeof name === 'string' && name.trim().length > 0 && name.length <= 200 && !/[\u0000-\u001f\u007f\u2028\u2029]/.test(name));
+}
+
+function validPreference(value: unknown): value is ProductPreference {
+    if (!value || typeof value !== 'object') return false;
+    const id = value as Partial<ProductPreference>;
+    return typeof id.rxcui === 'string' && /^[1-9][0-9]{0,19}$/.test(id.rxcui) &&
+        typeof id.din === 'string' && /^[0-9]{8}$/.test(id.din) &&
+        (id.default === undefined || typeof id.default === 'boolean') &&
+        (id.substances === undefined || validNames(id.substances));
+}
+
+export function matchDefaultProduct(prefix: string, configured?: unknown) {
+    return matchDefaultProductAt(prefix, configured);
+}
+
+/** At an empty colon, a recognized medication header takes precedence over the generic workspace default. */
+export function matchDefaultProductAt(prefix: string, configured: unknown = bundledProducts, emptyHeader?: string) {
     if (!configured || typeof configured !== 'object' || Array.isArray(configured)) return undefined;
-    const query = prefix.normalize('NFKC').trim().toLowerCase();
+    const query = normalize(prefix);
     if ((query && query.length < 2) || query.length > 100) return undefined;
     const options = Object.entries(configured).flatMap(([name, id]) =>
-        name.trim() && name.length <= 100 && !/[\u0000-\u001f]/.test(name) && matchesId(id)
-            ? [{ name, key: name.normalize('NFKC').trim().toLowerCase(), rxcui: id.rxcui, din: id.din }] : []);
-    const exact = options.filter(p => p.key === query);
-    const matches = exact.length ? exact : options.filter(p => p.key.startsWith(query));
-    return matches.length === 1 ? matches[0] : undefined;
+        name.trim() && name.length <= 100 && !/[\u0000-\u001f]/.test(name) && validPreference(id)
+            ? [{ name, key: normalize(name), rxcui: id.rxcui, din: id.din, preferred: id.default === true,
+                substances: (id.substances ?? []).map(normalize) }] : []);
+    const lookup = query || normalize(emptyHeader ?? '');
+    if (lookup.length >= 2) {
+        const exact = options.filter(option => option.key === lookup || option.substances.includes(lookup));
+        const matches = exact.length ? exact : options.filter(option =>
+            option.key.startsWith(lookup) || option.substances.some(name => name.startsWith(lookup)));
+        if (query || matches.length) return matches.length === 1 ? matches[0] : undefined;
+    }
+    if (options.length === 1) return options[0];
+    const preferred = options.filter(option => option.preferred);
+    return preferred.length === 1 ? preferred[0] : undefined;
 }
 
 /** Only a loopback terminology endpoint is accepted. No source document is sent. */
@@ -42,7 +71,7 @@ export function searchOptions(value: unknown): RxNormSearchOptions | undefined {
 
 /** Cache only recently verified exact defaults within a single catalog release. */
 export class RxNormProductSearch {
-    private readonly cache = new Map<string, { expires: number; display: string }>();
+    private readonly cache = new Map<string, { expires: number; display: string; ingredientNames: string[]; presentation?: Presentation }>();
     constructor(
         private readonly fetcher: typeof fetch = globalThis.fetch,
         private readonly debounceMs = 200,
@@ -51,14 +80,14 @@ export class RxNormProductSearch {
 
     clear(): void { this.cache.clear(); }
 
-    async search(query: string, options: RxNormSearchOptions, token?: CancellationToken): Promise<RxNormProduct | undefined> {
-        const selected = matchDefaultProduct(query, options.defaultProducts);
+    async search(query: string, options: RxNormSearchOptions, token?: CancellationToken, emptyHeader?: string): Promise<RxNormProduct | undefined> {
+        const selected = matchDefaultProductAt(query, options.defaultProducts, emptyHeader);
         if (!searchOptions(options) || !selected || token?.isCancellationRequested) return;
         const { name, rxcui, din } = selected;
         const identity = { name, rxcui, din, release: options.release };
-        const key = JSON.stringify([options.url, options.release, rxcui, din]);
+        const key = JSON.stringify([options.url, options.release, rxcui, din, selected.substances]);
         const cached = this.cache.get(key);
-        if (cached && cached.expires > Date.now()) return { ...identity, display: cached.display };
+        if (cached && cached.expires > Date.now()) return { ...identity, display: cached.display, ingredientNames: cached.ingredientNames, presentation: cached.presentation };
         this.cache.delete(key);
         const controller = new AbortController();
         const subscription = token?.onCancellationRequested(() => controller.abort());
@@ -82,12 +111,19 @@ export class RxNormProductSearch {
             const payload = JSON.parse(raw);
             if (payload?.release !== options.release || payload.rxcui !== rxcui || !Array.isArray(payload.items) ||
                 typeof payload.rxnormDisplay !== 'string' || !payload.rxnormDisplay.trim() || payload.rxnormDisplay.length > 2000 ||
-                /[\u0000-\u001f\u007f\u2028\u2029]/.test(payload.rxnormDisplay) ||
-                payload.items.filter((p: { din?: string } | null) => p?.din === din).length !== 1) return;
+                /[\u0000-\u001f\u007f\u2028\u2029]/.test(payload.rxnormDisplay)) return;
+            const eligible = payload.items.filter((p: { din?: string } | null) => p?.din === din);
+            if (eligible.length !== 1 || !validNames(eligible[0].ingredientNames)) return;
+            const ingredientNames: string[] = eligible[0].ingredientNames;
+            const verified = ingredientNames.map(normalize);
+            if (selected.substances.some(name => !verified.includes(name))) return;
             const display = payload.rxnormDisplay as string;
+            const { routes, strength } = eligible[0];
+            const presentation: Presentation | undefined = Array.isArray(routes) && routes.every((r: unknown) => typeof r === 'string') &&
+                (strength === undefined || typeof strength === 'string') ? { routes, strength } : undefined;
             if (this.cache.size >= 100) this.cache.delete(this.cache.keys().next().value!);
-            this.cache.set(key, { expires: Date.now() + 60_000, display });
-            return { ...identity, display };
+            this.cache.set(key, { expires: Date.now() + 60_000, display, ingredientNames, presentation });
+            return { ...identity, display, ingredientNames, presentation };
         } catch { return; }
         finally { if (timeout) clearTimeout(timeout); subscription?.dispose(); }
     }

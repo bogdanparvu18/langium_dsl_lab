@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { registerSubstancePreview } from './substance-preview.js';
 import { registerDefaultProductTab } from './default-product-tab.js';
 import { registerMonographs } from './monograph.js';
 import { registerProductDetails } from './product-details.js';
@@ -44,8 +45,10 @@ function rxnormSearchConfiguration() {
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
     registerContextHelp(context);
-    registerMonographs(context);
-    registerProductDetails(context);
+    const passageChanged = new vscode.EventEmitter<void>();
+    context.subscriptions.push(passageChanged);
+    registerMonographs(context, () => passageChanged.fire());
+    registerProductDetails(context, passageChanged.event);
     const rxnorm = registerRxNorm(context);
     const serverModule = context.asAbsolutePath(path.join('out', 'language', 'main.cjs'));
     const debugOptions = {
@@ -197,7 +200,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     await languageClient.start();
     started = true;
-    registerDefaultProductTab(context, params => languageClient.sendRequest('clinical-dsl/defaultProductAt', params));
+    const lookup: Parameters<typeof registerDefaultProductTab>[1] = params =>
+        languageClient.sendRequest('clinical-dsl/defaultProductAt', params);
+    const dismissPreview = registerSubstancePreview(context, lookup);
+    registerDefaultProductTab(context, params => {
+        dismissPreview();
+        return lookup(params);
+    });
     refresh.fire();
 }
 

@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { matchDefaultProduct } from 'clinical-dsl-language';
+import { matchDefaultProduct, matchDefaultProductAt } from 'clinical-dsl-language';
 import type { CompletionItem } from 'vscode-languageclient/node';
 import { productTargetAt } from './context-help.js';
 
@@ -10,7 +10,7 @@ type Request = { textDocument: { uri: string }; position: { line: number; charac
 type Lookup = (request: Request) => Promise<CompletionItem | null>;
 
 /** Claim Tab only at an editable product target with exactly one configured default. */
-function target(editor: vscode.TextEditor | undefined) {
+function target(editor: vscode.TextEditor | undefined, typedPrefixOnly = false) {
     if (!editor || editor.document.languageId !== 'clinical-dsl' || !vscode.workspace.isTrusted ||
         editor.selections.length !== 1 || !editor.selection.isEmpty) return;
     const doc = editor.document;
@@ -29,14 +29,18 @@ function target(editor: vscode.TextEditor | undefined) {
     if (!at) return;
     const quoted = at.kind === 'product' || at.kind === 'rxcui';
     const prefix = text.slice(at.start + (quoted ? 1 : 0), offset);
-    if (prefix.length === 0 && at.kind !== 'empty') return;
-    const product = matchDefaultProduct(prefix, defaults);
+    if ((prefix.length === 0 && at.kind !== 'empty') || (typedPrefixOnly && prefix.trim().length < 2)) return;
+    const product = matchDefaultProductAt(prefix, defaults, at.kind === 'empty' ? at.medication.name : undefined);
     if (product) return {
         ...product,
         release: config.get<string>('release', '2026-10-05'),
         url: config.get<string>('searchUrl', 'http://127.0.0.1:8765')
     };
     return undefined;
+}
+
+export function previewTarget(editor: vscode.TextEditor | undefined) {
+    return target(editor, true);
 }
 
 export function registerDefaultProductTab(context: vscode.ExtensionContext, lookup: Lookup): void {
@@ -71,7 +75,8 @@ export function registerDefaultProductTab(context: vscode.ExtensionContext, look
                 if (!unchanged()) return;
                 const expected = target(editor);
                 if (!expected || expected.rxcui !== current.rxcui || expected.din !== current.din ||
-                    expected.name !== current.name || expected.release !== current.release || expected.url !== current.url) return;
+                    expected.name !== current.name || expected.release !== current.release || expected.url !== current.url ||
+                    JSON.stringify(expected.substances) !== JSON.stringify(current.substances)) return;
                 const acceptance = item?.command?.arguments?.[0];
                 if (item?.command?.command !== afterAcceptance || !item.textEdit || !('range' in item.textEdit) ||
                     acceptance?.uri !== uri || acceptance.rxcui !== expected.rxcui || acceptance.din !== expected.din ||
@@ -88,8 +93,13 @@ export function registerDefaultProductTab(context: vscode.ExtensionContext, look
                 if (applied && vscode.window.activeTextEditor === editor) {
                     await vscode.commands.executeCommand(afterAcceptance, acceptance);
                 }
-            } catch {
-                if (unchanged()) void vscode.window.showWarningMessage('Unable to apply the default product. Check the local language and Scala services.');
+            } catch (error) {
+                if (!unchanged()) return;
+                const reason = (error as { data?: { reason?: string } } | null)?.data?.reason;
+                const message = reason === 'externalMedicationReferences'
+                    ? 'Another file prescribes this Medication. Rename it across the workspace before applying a different substance.'
+                    : 'Unable to apply the default product. Check the local language and Scala services.';
+                void vscode.window.showWarningMessage(message);
             }
         }),
         { dispose: () => { void vscode.commands.executeCommand('setContext', contextKey, false); } }

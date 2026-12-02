@@ -27,13 +27,21 @@ The command is **Clinical DSL: Context Help (?)** in the Command Palette. Its de
 
 Medication and plan keywords and their supported values accept mixed case. Units, routes and frequencies are normalized for downstream processing. The patient declaration keeps its existing structure.
 
-For product entry, type `Medication Dimineata: tyle` and press **Tab** to keep the alias `Dimineata`. Typing just `tyle` on a new line and pressing Tab generates the first available alias, such as `Med1` or `Med2`. The extension applies the configured Tylenol product and Canadian presentation directly, with no product or DIN picker. Its shipped setting maps Tylenol to RxCUI `209459` and DIN `00559407`, the 500 mg tablet. It uses an explicit project preference. The extension does not collect prescribing or usage statistics.
+Type `ac` or `ace` on a new line, then press **Tab** to insert the configured Tylenol Extra Strength product under its RxNorm ingredient name, `acetaminophen`. Typing `as` or `asp` selects the configured aspirin 500 mg oral tablet. The inline preview shows the proposed declaration as you type. Tab writes it to the document. The preview uses the local catalog and previously cached PDF, and typing does not start a download. An existing declaration such as `Medication Dimineata: ace` also takes the ingredient name and its linked Plan references in the same file are updated. Each product has its own configured RxCUI and Canadian DIN.
 
-With this presentation and the matching July 2024 monograph, the medication line reads:
+For the configured Tylenol presentation and its July 2024 monograph the generated declaration is
 
 ```text
-Medication Dimineata: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
+Medication acetaminophen: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
 ```
+
+For the aspirin 500 mg tablet the generated declaration is
+
+```text
+Medication aspirin: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
+```
+
+Its dose and frequency come from the adult pain and fever passage on page 57 for Aspirin Extra Strength. The source specifies one or two tablets per dose and a maximum of eight tablets daily. [Aspirin monograph, revised November 18, 2026](https://pdf.hres.ca/dpd_pm/00086743.PDF#page=57).
 
 The local catalog supplies route and strength. The verified monograph supplies dose and frequency when a single supported passage applies. Review and edit the fields inline. Hover over **Product Details** below the declaration for the exact product and source. The two generated source comments above the line preserve the binding and PDF revision across save, reopen and export. Langium checks edited dose and frequency, and Scala repeats the check during final resolution. [Configuration, source handling and bridge contract](RXNORM-AUTOCOMPLETE.md).
 
@@ -162,7 +170,7 @@ Use only one declaration with a given medication name in a document; names that 
 
 Supported units are normalized to lowercase, while routes and frequencies are normalized to uppercase before projection. Strengths such as `160MG/5ML` and `160 mg / 5 ml` become `160 mg/5 ml`. Product strength and dose form are distinct from the administered dose. Normalization does not rewrite the user's document.
 
-An explicit binding makes the Medication name a local alias. Plan references continue to use that alias. Scala checks the saved ID and product name against the specified RxNorm release and checks the Canadian DIN and PDF revision for a pinned monograph. To use a different default for future orders, update `clinicalDsl.rxnorm.defaultProducts` with the verified RxCUI and DIN.
+The Medication identifier is the name used by Plan references. On default completion the editor derives it from the exact product’s RxNorm ingredient names. Scala checks the saved product ID and canonical display against the RxNorm release and checks the Canadian DIN and PDF revision for a pinned monograph. Configure additional entries in `clinicalDsl.rxnorm.defaultProducts` with their RxCUI, DIN and any substance search names.
 
 ### 3.4 Plans and typed cross-references
 

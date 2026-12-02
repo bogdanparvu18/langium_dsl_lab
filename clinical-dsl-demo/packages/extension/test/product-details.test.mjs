@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { build } from 'esbuild';
+import { harness, bound } from './support/monograph.mjs';
 
 const require = createRequire(import.meta.url);
 const bundle = (await build({
@@ -12,7 +13,7 @@ const bundle = (await build({
     platform: 'node', format: 'cjs', bundle: true, write: false, external: ['vscode']
 })).outputFiles[0].text;
 
-function editor(text) {
+function editor(text, memory = new Map()) {
     const commands = new Map();
     const modals = [];
     let provider;
@@ -31,7 +32,7 @@ function editor(text) {
     const module = { exports: {} };
     vm.runInNewContext(bundle, { module, exports: module.exports, require: id => id === 'vscode' ? vscode : require(id),
         process, console, setTimeout, clearTimeout, URL, TextEncoder, TextDecoder });
-    module.exports.registerProductDetails({ subscriptions: [] });
+    module.exports.registerProductDetails({ subscriptions: [], workspaceState: memory });
     return { doc, modals,
         lenses: () => provider.provideCodeLenses(doc, { isCancellationRequested: false }),
         click: lens => commands.get(lens.command.command)(...lens.command.arguments) };
@@ -73,4 +74,35 @@ test('only bound medications receive details and each click uses the correspondi
 test('a duplicated or malformed reference cannot display a stale product', () => {
     assert.equal(editor([header, header, line].join('\n')).lenses().length, 0);
     assert.equal(editor([header.replace('900001', 'bad'), line].join('\n')).lenses().length, 0);
+});
+
+test('a reopened default shows its real source page and context offline only for the verified DIN and PDF', async t => {
+    const instruction = { dose: '20 mg', frequency: 'Q6H PRN', page: 57,
+        context: 'Adults · pain and fever (synthetic passage)', evidence: 'Synthetic tablet instruction.' };
+    const info = { regimenSuggestions: [instruction] };
+    const h = await harness(t, { info });
+    const source = `// @rxnorm Morning ${bound.rxcui} ${bound.release} 00012345 "${bound.display}"\nMedication Morning:`;
+    h.edit(source);
+    await h.accept({ din: '00012345' });
+    const saved = h.document.getText();
+    const reopened = editor(saved, h.memory);
+    const [lens] = reopened.lenses();
+    assert.ok(lens.command.tooltip.includes('Monograph regimen context (PDF p. 57): ' + instruction.context));
+    await reopened.click(lens);
+    assert.equal(reopened.modals[0][1].detail, lens.command.tooltip);
+
+    for (const changed of [saved.replaceAll('00012345', '00012346'),
+        saved.replace('b'.repeat(64), 'c'.repeat(64)), saved.replaceAll(bound.rxcui, '900002'),
+        saved.replaceAll(bound.release, '2026-11-02')]) {
+        assert.doesNotMatch(editor(changed, h.memory).lenses()[0].command.tooltip, /pain and fever/);
+    }
+    const forged = saved.replace('Medication Morning:', '// Adults · pain and fever (forged)\nMedication Morning:');
+    assert.doesNotMatch(editor(forged).lenses()[0].command.tooltip, /pain and fever/);
+
+    for (const bad of [[], [instruction, instruction], [{ ...instruction, context: 'Adults\nFake label' }],
+        [{ ...instruction, context: 'Adult'.repeat(500) }], [{ ...instruction, page: -1 }]]) {
+        info.regimenSuggestions = bad;
+        await h.reopen();
+        assert.doesNotMatch(editor(h.document.getText(), h.memory).lenses()[0].command.tooltip, /pain and fever/);
+    }
 });

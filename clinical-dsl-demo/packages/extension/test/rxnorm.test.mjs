@@ -143,6 +143,7 @@ async function harness(options = {}) {
             dispose() { this.listeners.clear(); }
         },
         Range: class { constructor(...args) { this.values = args; } contains() { return true; } },
+        ThemeColor: class { constructor(id) { this.id = id; } },
         MarkdownString: class {
             text = ''; blocks = [];
             appendText(value) { this.text += value; }
@@ -163,6 +164,7 @@ async function harness(options = {}) {
             registerCodeLensProvider: (_selector, provider) => { providers.codeLens = provider; return { dispose() {} }; } },
         window: { activeTextEditor: { document, selections: [] }, onDidChangeTextEditorSelection: listen('cursor'),
             onDidChangeActiveTextEditor: listen('editor'), createOutputChannel: () => output,
+            createTextEditorDecorationType: () => ({ dispose() {} }),
             withProgress: async (_options, callback) => callback(),
             showInformationMessage: async message => { notices.push({ type: 'info', message }); },
             showWarningMessage: async message => { notices.push({ type: 'warning', message }); },

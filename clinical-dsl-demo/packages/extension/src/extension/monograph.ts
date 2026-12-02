@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { createHash } from 'node:crypto';
+import { isPassage, updatePassage } from './monograph-passage.js';
 import { searchOptions, type MonographSource } from 'clinical-dsl-language';
 import { bindingAt, confirmedSourceEdits, regimenEdits, sourceRoute, sourceStrength, validDraftDose, validDraftFrequency } from './regimen-edits.js';
 
@@ -29,17 +30,16 @@ interface RegimenSuggestion {
     evidence: string;
 }
 
-function regimenSuggestion(value: unknown): value is RegimenSuggestion {
+export function regimenSuggestion(value: unknown): value is RegimenSuggestion {
     if (!record(value)) return false;
     return typeof value.dose === 'string' && validDraftDose(value.dose) &&
         typeof value.frequency === 'string' && validDraftFrequency(value.frequency) &&
-        typeof value.page === 'number' && Number.isSafeInteger(value.page) && value.page > 0 &&
-        typeof value.context === 'string' && !!value.context.trim() &&
+        isPassage(value) &&
         typeof value.evidence === 'string' && !!value.evidence.trim();
 }
 
 async function fillRegimen(editor: vscode.TextEditor, binding: NonNullable<ReturnType<typeof bindingAt>> & { release: string },
-    version: number, suggestions: unknown, product: CanadianProduct, reference?: MonographSource
+    version: number, draft: RegimenSuggestion | undefined, product: CanadianProduct, reference?: MonographSource
 ): Promise<{ applied?: RegimenSuggestion, note?: string }> {
     const document = editor.document;
     const changed = document.version !== version;
@@ -52,8 +52,6 @@ async function fillRegimen(editor: vscode.TextEditor, binding: NonNullable<Retur
     if (changed) {
         note = 'The document changed during lookup. Your entries were preserved.';
     } else {
-        const draft = Array.isArray(suggestions) && suggestions.length === 1 && regimenSuggestion(suggestions[0])
-            ? suggestions[0] : undefined;
         const defaults = binding.din ? product : undefined;
         const fields = regimenEdits(text, binding, draft?.dose, draft?.frequency, product.routes, defaults);
         if (fields?.length) {
@@ -61,7 +59,7 @@ async function fillRegimen(editor: vscode.TextEditor, binding: NonNullable<Retur
             if (fields[0].addedRegimen) applied = draft;
         }
         if (!fields) note = 'The monograph pair could not be added alongside the existing Medication fields.';
-        else if (!draft && (suggestions !== undefined || defaults)) note = 'No unambiguous dose and frequency could be extracted for this presentation.';
+        else if (!draft && (reference || defaults)) note = 'No unambiguous dose and frequency could be extracted for this presentation.';
         else if (!fields.length && draft) note = 'The existing dose and frequency were kept. Review them for the selected product.';
         if (defaults) {
             const missing = [!sourceRoute(product.routes) && 'route', !sourceStrength(product.strength) && 'strength'].filter(Boolean);
@@ -88,7 +86,7 @@ function candidate(value: unknown): value is CanadianProduct {
             Array.isArray(list) && list.every(text => typeof text === 'string'));
 }
 
-function signedPdfUrl(origin: string, path: unknown, digest: unknown, selection: URLSearchParams): URL {
+export function signedPdfUrl(origin: string, path: unknown, digest: unknown, selection: URLSearchParams): URL {
     if (typeof path !== 'string' || !path.startsWith('/monograph.pdf?') ||
         typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest)) throw new Error('Invalid cached PDF link.');
     const pdf = new URL(path, origin);
@@ -117,7 +115,7 @@ async function json(url: URL, method: 'GET' | 'POST', signal: AbortSignal): Prom
 }
 
 /** This command runs after native completion applies its edits, or explicitly from the palette. */
-export function registerMonographs(context: vscode.ExtensionContext): void {
+export function registerMonographs(context: vscode.ExtensionContext, onPassageChanged?: () => void): void {
     let previous: vscode.CancellationTokenSource | undefined;
 
     async function open(expected?: Acceptance): Promise<void> {
@@ -239,8 +237,12 @@ export function registerMonographs(context: vscode.ExtensionContext): void {
                     `Health Canada has a different PDF revision for DIN ${choice.din}. Use this revision to validate ${alias}?`, update);
                 if (answer !== update || !current()) return;
             }
+            const suggestions = info.regimenSuggestions;
+            const draft = Array.isArray(suggestions) && suggestions.length === 1 && regimenSuggestion(suggestions[0])
+                ? suggestions[0] : undefined;
             const { applied, note } = await fillRegimen(editor, { ...bound, release: options.release }, initialVersion,
-                info.regimenSuggestions, choice, reference);
+                draft, choice, reference);
+            if (current() && await updatePassage(context.workspaceState, reference, draft)) onPassageChanged?.();
             if (!bound.din && !document.isUntitled && saved !== choice.din && current()) {
                 await context.workspaceState.update(selectionKey, choice.din);
             }

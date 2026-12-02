@@ -1,6 +1,6 @@
 import { AstUtils, CstUtils, GrammarAST, GrammarUtils, type LangiumDocument } from 'langium';
 import { CompletionItemKind, type CompletionItem } from 'vscode-languageserver';
-import { isMedication, type Medication } from './generated/ast.js';
+import { isMedication, isPlan, type Medication } from './generated/ast.js';
 import { formatProductReference, productReferenceComments } from './product-reference.js';
 import { monographSourceComments, readMonographSource } from './monograph-source.js';
 import type { RxNormProduct } from './rxnorm-product-search.js';
@@ -9,17 +9,29 @@ export type ProductCompletionTarget =
     | { kind: 'standalone'; start: number; end: number }
     | { kind: 'empty' | 'name' | 'bare' | 'rxcui' | 'product'; start: number; end: number; medication: Medication };
 
-function newAlias(document: LangiumDocument, medication?: Medication): string {
-    const names = new Set(AstUtils.streamContents(document.parseResult.value).filter(isMedication)
-        .filter(node => node !== medication && typeof node.name === 'string').map(node => node.name.toLowerCase()));
-    let number = 1;
-    while (names.has('med' + number)) number++;
-    return 'Med' + number;
+/** The visible name is built exclusively from the exact product's verified RxNorm ingredients. */
+function ingredientAlias(ingredients: readonly string[], names: Set<string>, medication?: Medication): string | undefined {
+    if (!ingredients?.length) return undefined;
+    const components: string[] = [];
+    for (const ingredient of ingredients) {
+        if (typeof ingredient !== 'string') return undefined;
+        const normalized = ingredient.normalize('NFKD').replace(/\p{M}/gu, '');
+        const words = normalized.match(/[A-Za-z0-9_]+/g);
+        if (!words?.length || /[^\x20-\x7e]/.test(normalized)) return undefined;
+        components.push(words.join('_'));
+    }
+    const base = components.join('_').replace(/^(?=[0-9])/, '_');
+    const old = medication?.name;
+    if (medication?.rxcui && old?.startsWith(base + '_') && /^[2-9]\d*$|^1\d+$/.test(old.slice(base.length + 1)) &&
+        !names.has(old.toLowerCase())) return old;
+    let alias = base;
+    for (let suffix = 2; names.has(alias.toLowerCase()); suffix++) alias = base + '_' + suffix;
+    return alias;
 }
 
-/** Store the exact default in separate portable metadata. Keep the declaration's alias and clinician fields. */
+/** Store the exact default in separate portable metadata. Rename its Plan references and keep the clinician's fields. */
 export function productCompletion(document: LangiumDocument, target: ProductCompletionTarget,
-    product: RxNormProduct, prefix: string): CompletionItem | undefined {
+    product: RxNormProduct, prefix: string, globalNames: Iterable<string> = []): CompletionItem | undefined {
     const text = document.textDocument;
     const source = text.getText();
     const eol = source.includes('\r\n') ? '\r\n' : '\n';
@@ -28,8 +40,15 @@ export function productCompletion(document: LangiumDocument, target: ProductComp
     const leaves = cst ? CstUtils.flattenCst(cst).filter(node => !node.hidden).toArray() : [];
     if (leaves.some(node => node.text === '{')) return undefined;
     const colon = leaves.find(node => node.text === ':');
-    const createAlias = !med || (target.kind === 'name' && !colon);
-    const alias = createAlias ? newAlias(document, med) : med.name;
+    const declarations = AstUtils.streamContents(document.parseResult.value).toArray();
+    // The prefix-masked parse can give us a different AST object at the same source offset.
+    const names = new Set(declarations.filter(isMedication).filter(node => node.$cstNode?.offset !== cst?.offset &&
+        typeof node.name === 'string').map(node => node.name.toLowerCase()));
+    const reservedNames = new Set(names);
+    for (const name of globalNames) {
+        if (name.toLowerCase() !== med?.name?.toLowerCase()) reservedNames.add(name.toLowerCase());
+    }
+    const alias = ingredientAlias(product.ingredientNames, reservedNames, med);
     if (!alias) return undefined;
 
     const marker = formatProductReference(alias, product);
@@ -58,8 +77,31 @@ export function productCompletion(document: LangiumDocument, target: ProductComp
         if (pin.status !== 'selected' || pin.source.rxcui !== product.rxcui ||
             pin.source.release !== product.release || pin.source.din !== product.din) {
             for (const old of monographSourceComments(med)) additional.push(makeEdit(old.offset, old.end, ''));
+        } else if (med.name !== alias) {
+            const [old] = monographSourceComments(med);
+            const renamed = old.text.replace(/^(\/\/\s*@monograph[ \t]+)\S+/i, '$1' + alias);
+            additional.push(makeEdit(old.offset, old.end, renamed));
         }
         if (target.kind === 'name') replacement = alias + (colon ? '' : ':');
+        if (med.name !== alias) {
+            const name = GrammarUtils.findNodeForProperty(cst, 'name');
+            if (!name) return undefined;
+            if (target.kind !== 'name') additional.push(makeEdit(name.offset, name.end, alias));
+            for (const plan of declarations.filter(isPlan)) {
+                for (const ref of GrammarUtils.findNodesForProperty(plan.$cstNode, 'medication')) {
+                    if (ref.text.toLowerCase() !== med.name.toLowerCase()) continue;
+                    if (names.has(med.name.toLowerCase())) return undefined; // ambiguous old link
+                    additional.push(makeEdit(ref.offset, ref.end, alias));
+                }
+            }
+        }
+        if (colon) {
+            // Change only the whitespace immediately before a same-line colon.
+            // Include the colon in this edit to keep adjacent cursor replacements distinct.
+            const line = source.slice(source.lastIndexOf('\n', colon.offset - 1) + 1, colon.offset);
+            const gap = /[ \t]*$/.exec(line)![0];
+            if (line.trim() && gap) additional.push(makeEdit(colon.offset - gap.length, colon.end, ':'));
+        }
         for (const [label, property] of [['product', 'productName'], ['rxcui', 'rxcui'], ['rxnormRelease', 'rxnormRelease']]) {
             const keywords = leaves.filter(node => GrammarAST.isKeyword(node.grammarSource) && node.grammarSource.value === label &&
                 AstUtils.getContainerOfType(node.grammarSource, GrammarAST.isParserRule)?.name === 'Medication');
@@ -95,6 +137,7 @@ export function productCompletion(document: LangiumDocument, target: ProductComp
     }
     return {
         label: product.name,
+        data: { presentation: product.presentation },
         kind: CompletionItemKind.Value,
         detail: `Default · RxCUI ${product.rxcui} · DIN ${product.din}`,
         documentation: { kind: 'plaintext', value: 'Use the configured default. View its identity and monograph in Product Details.' },

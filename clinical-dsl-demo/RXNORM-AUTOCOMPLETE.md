@@ -1,16 +1,24 @@
 # Apply a default RxNorm product with Tab
 
-In a trusted VS Code workspace, type `Medication Dimineata: tyle` and press **Tab** immediately after `tyle`. The extension applies the configured Tylenol presentation directly. There is no product or DIN picker. On its own line, `tyle` followed by Tab creates a declaration with the first available local alias, such as `Med1` or `Med2`. Typing the prefix after `Medication Dimineata:` keeps `Dimineata` as the alias used in the Plan. Prefixes are case-insensitive and need no quotes.
+In a trusted VS Code workspace type `ac` or `ace` on a new line and press **Tab**. The editor applies the configured Tylenol Extra Strength presentation and names the declaration `acetaminophen`, its verified RxNorm ingredient. The brand shorthand `tyle` selects the same product. Alternatively, `as` or `asp` selects the configured aspirin presentation. These prefixes are case-insensitive and need no quotes.
 
-For example, with the bundled Tylenol mapping and the July 3, 2024 Canadian monograph, the resulting medication line is:
+With the bundled Tylenol mapping and the July 3, 2024 Canadian monograph, the generated declaration is
 
 ```text
-Medication Dimineata: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
+Medication acetaminophen: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
 ```
 
 Each field is ordinary editable DSL text. The dose and interval in this example represent one passage for the specified presentation and population. The source passage also sets single-dose and daily limits. [Tylenol monograph, page 14](https://pdf.hres.ca/dpd_pm/00076531.PDF#page=14).
 
-Hover over **Product Details** below the medication to see the full RxNorm product name, RxCUI, DIN, release, current order fields and, once the PDF is recorded, its checksum. Click the control to keep those details open. Enable VS Code's `editor.codeLens` setting if the control is hidden. To open the PDF, place the cursor in the medication and run **Clinical DSL: Open Health Canada Product Monograph**.
+For the aspirin 500 mg oral tablet (RxCUI `198471`, DIN `02150336`), the November 18, 2026 monograph gives a distinct instruction for pain and fever in adults aged 18 and over. Page 57 of the Aspirin Extra Strength patient leaflet gives one or two tablets per dose, with a maximum of eight tablets daily. The draft uses the lower stated dose. The adjacent migraine instructions have a different initial dose. [Aspirin monograph, page 57](https://pdf.hres.ca/dpd_pm/00086743.PDF#page=57).
+
+```text
+Medication aspirin: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
+```
+
+As you type the first two or three letters, a read-only inline preview shows the proposed declaration. The product catalog supplies the route and strength. Dose and frequency appear when the matching verified PDF is already cached and contains a supported instruction. Press Tab to write the editable declaration. Typing alone never downloads a PDF. If the preview is hidden, enable `editor.inlineSuggest.enabled`.
+
+Hover over **Product Details** below the medication to see the full RxNorm product name, RxCUI, DIN, release, current order fields and, once the PDF is recorded, its checksum. Click the control to keep those details open. Enable VS Code's `editor.codeLens` setting if the control is hidden. A verified regimen also shows its population, indication when stated, and PDF page in the same workspace. To open the PDF, place the cursor in the medication and run **Clinical DSL: Open Health Canada Product Monograph**.
 
 ## Set up the default
 
@@ -36,14 +44,15 @@ The extension ships with this configuration. Set the release to the one imported
   "clinicalDsl.rxnorm.searchUrl": "http://127.0.0.1:8765",
   "clinicalDsl.rxnorm.release": "2026-10-05",
   "clinicalDsl.rxnorm.defaultProducts": {
-    "Tylenol": { "rxcui": "209459", "din": "00559407" }
+    "Tylenol": { "rxcui": "209459", "din": "00559407", "substances": ["acetaminophen"], "default": true },
+    "aspirin": { "rxcui": "198471", "din": "02150336" }
   }
 }
 ```
 
-Each setting entry maps a shortcut to one exact RxNorm product and one eight-digit Canadian DIN. Keep both IDs as strings to preserve leading zeroes. The shipped entry is the **500 mg** Tylenol Extra Strength oral tablet. A project chooses its preferred presentation explicitly. The extension collects no usage statistics to rank products.
+Each entry maps a product shortcut and optional `substances` search terms to one exact RxNorm product and Canadian DIN. Keep both identifiers as strings to preserve leading zeroes. The project defines the preferred presentation. The service returns the ingredients from RxNorm, and these determine the medication name written in the document.
 
-Two or more typed characters can match a configured shortcut. Type more characters when several names share the prefix. An exact shortcut takes precedence. With one configured default, Tab immediately after `Medication Dimineata:` also applies it. Outside an eligible product position, Tab keeps its usual editor behavior. The local service verifies the RxCUI and DIN together for the configured release. If it cannot verify them, the extension leaves the text in place.
+Two or more typed characters can match a shortcut or substance. The shipped Tylenol entry has `default: true`, so Tab immediately after a declaration’s colon applies Tylenol. An ambiguous prefix leaves the draft in place until you type enough characters to identify a single product. The local service verifies the RxCUI and DIN together for the configured release.
 
 ## Where the inline values come from
 
@@ -57,7 +66,7 @@ The editor fills missing fields and preserves values already entered. When only 
 
 ## Saving, copying and validating
 
-The medication alias remains the name used by `Plan`. The document stores a generated `// @rxnorm` comment above the declaration containing its alias, RxCUI, release, DIN and exact display name. A separate `// @monograph` comment records the matching PDF checksum. Keep both with the declaration when copying it. If you rename an alias, keep it consistent in its markers and Plan references. Reopening the file restores the same presentation even if the workspace default later changes.
+An existing declaration such as `Medication Dimineata: ace` becomes `Medication acetaminophen:`. The editor updates linked Plan references in the same file. It declines a rename that would break a reference in another file. If `acetaminophen` is already in use, the new order uses an available name such as `acetaminophen_2`. The generated `// @rxnorm` comment stores the declaration name, RxCUI, release, DIN and exact product display. A separate `// @monograph` comment records the matching PDF checksum. Keep both when copying the declaration to preserve its identity across workspaces and preference changes.
 
 Langium checks edits to dose and frequency against the pinned source and marks the affected field. A missing, superseded or unsupported source is reported. Use **Clinical DSL: Open Health Canada Product Monograph** to review the source or a revised PDF for the saved DIN. Changing the RxNorm release requires reapplying and verifying the product against the intended release. Final resolution verifies the exact binding, any supplied product qualifiers and the dose and frequency against the pinned monograph.
 
