@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { productLookupTarget, searchOptions, type ProductLookupTarget } from 'clinical-dsl-language';
+import { matchesRequestedStrength, productLookupTarget, searchOptions, type ProductLookupTarget } from 'clinical-dsl-language';
 import type { CompletionItem } from 'vscode-languageclient/node';
 import { productTargetAt } from './context-help.js';
 
@@ -39,7 +39,7 @@ function target(editor: vscode.TextEditor | undefined, typedPrefixOnly = false):
     const left = doc.lineAt(position.line).text.slice(0, position.character);
     // Cursor movement on ordinary fields should not need a complete document parse.
     const lastWord = /[a-zA-Z_][\w-]*$/.exec(left)?.[0];
-    if (!/:\s*$/.test(left) && !(lastWord && lastWord.length >= 2) &&
+    if (!/:\s*$/.test(left) && !(lastWord && (lastWord.length >= 2 || lastWord.toLowerCase() === 'g')) &&
         !/\b(?:product|rxcui)\s+["'][^"']*$/i.test(left)) return;
     const at = cursorTarget(doc, position);
     if (!at || (!at.prefix && !at.empty) || (typedPrefixOnly && at.prefix.trim().length < 2)) return;
@@ -62,6 +62,8 @@ export function verifiedCompletion(item: CompletionItem | null, selected: Target
         typeof acceptance.rxcui !== 'string' || !/^[1-9]\d{0,19}$/.test(acceptance.rxcui) ||
         typeof acceptance.din !== 'string' || !/^\d{8}$/.test(acceptance.din)) return;
     if (selected.kind === 'configured' && (acceptance.rxcui !== selected.rxcui || acceptance.din !== selected.din)) return;
+    if (selected.kind === 'catalog' && selected.strength &&
+        !matchesRequestedStrength(selected.strength, item.data?.presentation?.strength)) return;
     return acceptance;
 }
 

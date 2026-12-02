@@ -11,7 +11,7 @@ export interface RxNormProduct extends ProductId {
 interface Preference extends ProductId { name: string; substances: string[] }
 export type ProductLookupTarget =
     | ({ kind: 'configured'; query: string } & Preference)
-    | { kind: 'catalog'; query: string; fallback?: Preference };
+    | { kind: 'catalog'; query: string; strength?: string; fallback?: Preference };
 
 const normalize = (text: string) => text.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
 const unsafeText = /[\u0000-\u001f\u007f\u2028\u2029]/;
@@ -37,9 +37,38 @@ function validPreference(value: unknown): value is ProductPreference {
         (id.substances === undefined || validNames(id.substances));
 }
 
+/** A document search can name an ingredient or brand and an explicit product strength, e.g. "brand 0.5 g". */
+export function qualifiedProductSearch(input: string): { query: string; strength: string } | undefined {
+    if (input.length > 100) return;
+    const match = /^([a-z_][\w-]+)[ \t]+(\d+(?:\.\d+)?)[ \t]*(mcg|mg|g)$/i.exec(input);
+    if (!match || !/[1-9]/.test(match[2])) return;
+    return { query: match[1].toLowerCase(), strength: match[2] + ' ' + match[3].toLowerCase() };
+}
+
+/** Decimal coefficient and power of ten in micrograms; preserve precision across unit conversions. */
+function massKey(input: unknown): string | undefined {
+    if (typeof input !== 'string' || input.length > 100) return;
+    const match = /^(\d+)(?:\.(\d+))?\s*(mcg|mg|g)$/i.exec(input.trim());
+    if (!match) return;
+    const fraction = match[2] ?? '';
+    const digits = (match[1] + fraction).replace(/^0+/, '');
+    if (!digits) return;
+    const coefficient = digits.replace(/0+$/, '');
+    const exponent = ({ g: 6, mg: 3, mcg: 0 } as const)[match[3].toLowerCase() as 'g' | 'mg' | 'mcg'];
+    return coefficient + 'e' + (exponent + digits.length - coefficient.length - fraction.length);
+}
+
+export function matchesRequestedStrength(request: string, actual: unknown): boolean {
+    const key = massKey(request);
+    return key !== undefined && key === massKey(actual);
+}
+
 /** Tell the editor what can be resolved without trusting a catalog identity before the server replies. */
 export function productLookupTarget(prefix: string, configured: unknown = {}, emptyHeader?: string): ProductLookupTarget | undefined {
-    if (!isRecord(configured) || unsafeText.test(prefix) || (emptyHeader && unsafeText.test(emptyHeader))) return undefined;
+    if (!isRecord(configured) || (emptyHeader && unsafeText.test(emptyHeader))) return undefined;
+    const qualified = qualifiedProductSearch(prefix);
+    if (qualified) return { kind: 'catalog', ...qualified };
+    if (unsafeText.test(prefix)) return undefined;
     const typed = normalize(prefix);
     const header = normalize(emptyHeader ?? '');
     if ((typed && typed.length < 2) || typed.length > 100 || (!typed && header.length > 100)) return undefined;
@@ -129,6 +158,7 @@ export class RxNormProductSearch {
         const url = new URL(target.kind === 'catalog' ? '/default-product' : '/canadian-products', options.url);
         url.searchParams.set('release', options.release);
         url.searchParams.set(target.kind === 'catalog' ? 'q' : 'rxcui', target.kind === 'catalog' ? target.query : target.rxcui);
+        if (target.kind === 'catalog' && target.strength) url.searchParams.set('strength', target.strength);
         if (confirmRxcui) url.searchParams.set('rxcui', confirmRxcui);
         const payload = await this.request(url, signal, confirmRxcui ? 'POST' : 'GET');
         if (!payload || payload.release !== options.release) return;
@@ -150,7 +180,8 @@ export class RxNormProductSearch {
             }
             const row = payload.item;
             if (status !== 'selected' || typeof payload.regimenVerified !== 'boolean' || !isRecord(row) ||
-                !validId(row) || (confirmRxcui && row.rxcui !== confirmRxcui)) return;
+                !validId(row) || (confirmRxcui && row.rxcui !== confirmRxcui) ||
+                (target.strength && !matchesRequestedStrength(target.strength, row.strength))) return;
             product = verifiedProduct(row, row, row.display, options.release);
             if (product) {
                 product.lookupMode = 'catalog';

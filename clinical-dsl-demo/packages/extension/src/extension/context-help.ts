@@ -115,7 +115,7 @@ export function contextHelpMessage(text: string, offset: number): string {
     const model = parseClinicalDocument(text);
     const target = productTargetAt(text, offset, model);
     if (target?.kind === 'standalone') {
-        return 'Type a product prefix on its own line, for example tyle, then press Tab to apply the verified catalog product. The Medication declaration shows dose, route, frequency and strength. Product Details shows the product identity.';
+        return 'Type a brand or ingredient on its own line, for example tyle. To choose a specific product strength, type tyl 500mg. Then press Tab to insert the verified product. Product Details identifies the Canadian presentation.';
     }
     if (target?.kind === 'bare') return medicationHelp(target.medication, undefined);
     const declarations: AstNode[] = [...model.patient, ...model.medication, ...model.plan, ...model.display]
@@ -128,7 +128,7 @@ export function contextHelpMessage(text: string, offset: number): string {
     if (isPlan(node)) return planHelp(node, field, model);
     if (isPatient(node)) return 'Patient NAME: age NUMBER, condition IDENTIFIER';
     if (isDisplayPlan(node)) return 'show PLAN — selects a plan for JSON preview and RxNorm export.';
-    return 'Type a prefix such as tyle and press Tab to create a Medication from the catalog. You can also start with Medication DemoMed: dose 10mg, route PO, frequency BID.';
+    return 'Type a prefix such as tyle on a new line, or add a product strength as in tyl 500mg. Press Tab to create a Medication from the catalog. You can also start with Medication DemoMed: dose 10mg, route PO, frequency BID.';
 }
 
 /** The key binding consumes ? before it reaches the document or language server. */

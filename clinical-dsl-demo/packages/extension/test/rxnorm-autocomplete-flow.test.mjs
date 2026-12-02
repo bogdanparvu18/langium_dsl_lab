@@ -207,35 +207,44 @@ test('the configured DIN fills four editable fields without a picker and the pla
     assert.deepEqual(JSON.parse((await lsp.preview(editor.uri, 1)).items[0].json).medication, parsed);
 });
 
-test('a new catalog entry completes through the real language server and editor without a workspace preference', { timeout: 15000 }, async t => {
-    const name = 'sampleine';
-    const display = 'sampleine 25 MG Oral Tablet [Example]';
-    const item = { brandName: 'Example', display, rxcui: '900006', din, ingredientNames: [name], routes: ['ORAL'], strength: '25 mg' };
-    const editor = await monographEditor(t, {
-        discover: (query, method) => ({ release, query, status: 'selected', reason: 'Synthetic catalog match.',
-            item: method === 'POST' ? item : { ...item, din: '00012345' }, regimenVerified: method === 'POST' }),
-        candidates: { release, rxcui: item.rxcui, rxnormDisplay: display,
-            items: [{ ...presentations[1], ingredientNames: [name], strength: '25 mg', ingredients: ['SAMPLEINE 25 MG'] }] },
-        info: { regimenSuggestions: [{ dose: '50 mg', frequency: 'q8h', page: 3,
-            context: 'Synthetic adult dosage section', evidence: 'Test instruction for two tablets.' }] },
-        noticeAction: () => undefined
+for (const scenario of [
+    { title: 'a new catalog entry completes without a workspace preference', input: 'sam', preferences: {} },
+    { title: 'a product strength in the document overrides a workspace preference', input: 'sam 25mg',
+        strength: '25 mg', preferences: { sampleine: { rxcui: '900007', din: '00012345' } } }
+]) {
+    test(scenario.title + ' through the language server and editor', { timeout: 15000 }, async t => {
+        const name = 'sampleine';
+        const display = 'sampleine 25 MG Oral Tablet [Example]';
+        const item = { brandName: 'Example', display, rxcui: '900006', din, ingredientNames: [name], routes: ['ORAL'], strength: '25 mg' };
+        const editor = await monographEditor(t, {
+            discover: (query, method) => ({ release, query, status: 'selected', reason: 'Synthetic catalog match.',
+                item: method === 'POST' ? item : { ...item, din: '00012345' }, regimenVerified: method === 'POST' }),
+            candidates: { release, rxcui: item.rxcui, rxnormDisplay: display,
+                items: [{ ...presentations[1], ingredientNames: [name], strength: '25 mg', ingredients: ['SAMPLEINE 25 MG'] }] },
+            info: { regimenSuggestions: [{ dose: '50 mg', frequency: 'q8h', page: 3,
+                context: 'Synthetic adult dosage section', evidence: 'Test instruction for two tablets.' }] },
+            noticeAction: () => undefined
+        });
+        const { input, preferences } = scenario;
+        const server = await languageServer(t, editor.origin, undefined, preferences, true);
+        await server.update(editor.uri, input);
+        const provisional = await server.defaultAt(editor.uri, input, 1, input.length, { commit: false });
+        assert.equal(provisional?.command?.arguments[0].din, '00012345');
+        const action = await server.defaultAt(editor.uri, input, 1, input.length, { commit: true, expectedRxcui: item.rxcui });
+        assert.ok(action?.command);
+        editor.edit(applyCompletion(input, action));
+        await editor.commands.get(action.command.command)(...action.command.arguments);
+        assert.equal(medicationLine(editor.document.getText()), 'Medication sampleine: dose 50 mg route PO frequency 8H strength 25 mg');
+        assertCompact(editor.document.getText(), name, item);
+        const query = scenario.strength ? { release, q: 'sam', strength: scenario.strength } : { release, q: 'sam' };
+        const searches = editor.requests.filter(entry => entry.path === '/default-product');
+        assert.deepEqual(searches.map(entry => [entry.method, entry.query]), [
+            ['GET', query], ['POST', { ...query, rxcui: item.rxcui }]
+        ]);
+        assert.equal(editor.requests.find(entry => entry.path === '/monograph').query.din, din);
+        assert.deepEqual(editor.picks, []);
     });
-    const server = await languageServer(t, editor.origin, undefined, {}, true);
-    await server.update(editor.uri, 'sam');
-    const provisional = await server.defaultAt(editor.uri, 'sam', 1, 3, { commit: false });
-    assert.equal(provisional?.command?.arguments[0].din, '00012345');
-    const action = await server.defaultAt(editor.uri, 'sam', 1, 3, { commit: true, expectedRxcui: item.rxcui });
-    assert.ok(action?.command);
-    editor.edit(applyCompletion('sam', action));
-    await editor.commands.get(action.command.command)(...action.command.arguments);
-    assert.equal(medicationLine(editor.document.getText()), 'Medication sampleine: dose 50 mg route PO frequency 8H strength 25 mg');
-    const searches = editor.requests.filter(entry => entry.path === '/default-product');
-    assert.deepEqual(searches.map(entry => [entry.method, entry.query]), [
-        ['GET', { release, q: 'sam' }], ['POST', { release, q: 'sam', rxcui: item.rxcui }]
-    ]);
-    assert.equal(editor.requests.find(entry => entry.path === '/monograph').query.din, din);
-    assert.deepEqual(editor.picks, []);
-});
+}
 
 test('an unmatched prefix and ambiguous configured keys offer no arbitrary product', { timeout: 10000 }, async t => {
     const backend = await catalog(t);

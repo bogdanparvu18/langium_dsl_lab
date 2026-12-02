@@ -27,15 +27,15 @@ The command is **Clinical DSL: Context Help (?)** in the Command Palette. Its de
 
 Medication and plan keywords and their supported values accept mixed case. Units, routes and frequencies are normalized for downstream processing. The patient declaration keeps its existing structure.
 
-Type an ingredient or brand prefix on a new line in a trusted VS Code workspace. For example, type `ibu` for ibuprofen, or `tyl` or `tyle` for Tylenol. Once the local service verifies the product and its source, the editor previews the declaration. Press **Tab** to insert it as editable text. The Medication name comes from the product’s RxNorm ingredients. Existing same-file Plan references follow a renamed declaration.
+Type an ingredient or brand prefix on a new line in a trusted VS Code workspace. Type `ibu` or `tyl` to search by name alone. To request a particular product strength, type `tyl 500mg` or `aspirin 500 mg` on a new line. The number in this search identifies the strength of the product. Once the local service verifies the product and its source, the editor previews the declaration. Press **Tab** to insert it as editable text. The Medication name comes from the product’s RxNorm ingredients. Existing same-file Plan references follow a renamed declaration.
 
-For the configured Tylenol presentation and its July 2024 monograph the generated declaration is
+For `tyl 500mg`, the Tylenol 500 mg tablet and its July 2024 monograph yield
 
 ```text
 Medication acetaminophen: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
 ```
 
-For the aspirin 500 mg tablet the generated declaration is
+For `aspirin 500 mg`, the verified 500 mg tablet and its monograph yield
 
 ```text
 Medication aspirin: dose 500 mg route PO frequency 4-6H PRN strength 500 mg

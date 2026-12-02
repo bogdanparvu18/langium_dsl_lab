@@ -232,3 +232,14 @@ test('a cold catalog preview confirms the same RxCUI and reads only the final DI
         assert.equal(h.document.getText(), input);
     }
 });
+
+test('a typed strength selects the matching product while the PDF independently supplies the dose', async t => {
+    const h = setup(t, 'dem 0.02 g');
+    await h.elapsed();
+    assert.equal(h.hints.at(-1), '→ Medication demomed: dose 40 mg route PO frequency 4-6H PRN strength 20 mg  [Tab]');
+    assert.equal(h.document.getText(), 'dem 0.02 g');
+    const wrong = setup(t, 'dem 25mg');
+    await wrong.elapsed();
+    assert.equal(wrong.hints.length, 0);
+    assert.equal(wrong.fetches.length, 0);
+});

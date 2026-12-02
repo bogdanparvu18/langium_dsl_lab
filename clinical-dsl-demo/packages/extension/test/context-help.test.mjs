@@ -160,6 +160,7 @@ test('help explains catalog completion and where to inspect its identity', async
   for (const source of ['tyle', 'Patient DemoPatient: age 30, condition DemoCondition\ntyle']) {
     const { message, commands } = await help(source, 'Show suggestions');
     assert.match(message, /on its own line, for example tyle/);
+    assert.match(message, /product strength, type tyl 500mg/);
     assert.match(message, /press Tab/);
     assert.match(message, /Product Details/);
     assert.deepEqual(commands, ['editor.action.triggerSuggest']);

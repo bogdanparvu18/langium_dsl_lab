@@ -102,6 +102,33 @@ describe('local RxNorm product search', () => {
         expect(fetcher).toHaveBeenCalledTimes(2);
     });
 
+    test('explicit strengths choose the catalog over a workspace shortcut on every request and use separate cache entries', async () => {
+        const calls: Array<[string | undefined, string | null, string | null, string | null]> = [];
+        const fetcher = async (url: URL, init?: RequestInit) => {
+            expect(url.pathname).toBe('/default-product');
+            calls.push([init?.method, url.searchParams.get('q'), url.searchParams.get('strength'), url.searchParams.get('rxcui')]);
+            return discovery('aspi', 'selected', { ...discovered, strength: url.searchParams.get('strength') === '0.025 g' ? '25 MG' : '50 mg' });
+        };
+        const search = new RxNormProductSearch(fetcher as unknown as typeof fetch, 0);
+        const first = await search.search('AsPi 0.025G', options);
+        expect(first).toMatchObject({ rxcui: discovered.rxcui, lookupMode: 'catalog', presentation: { strength: '25 MG' } });
+        expect(await search.search('aspi\t0.025 g', options, undefined, undefined, true, first!.rxcui)).toEqual(first);
+        expect(await search.search('aspi 50mg', options)).toMatchObject({ presentation: { strength: '50 mg' } });
+        expect(calls).toEqual([['GET', 'aspi', '0.025 g', null], ['POST', 'aspi', '0.025 g', discovered.rxcui],
+            ['GET', 'aspi', '50 mg', null]]);
+    });
+
+    test('a stale service cannot return a different mass, a rounded value or a concentration for a qualified search', async () => {
+        for (const value of ['24.99999999999999999 mg', '25 mg/mL', undefined, '50 mg']) {
+            for (const phase of ['GET', 'POST']) {
+                const fetcher = async (_url: URL, init?: RequestInit) =>
+                    discovery('brand', 'selected', { ...discovered, strength: init?.method === phase ? value : '0.025 g' });
+                const search = new RxNormProductSearch(fetcher as unknown as typeof fetch, 0);
+                expect(await search.search('brand 25000 mcg', options, undefined, undefined, true)).toBeUndefined();
+            }
+        }
+    });
+
     test('a cold preview cannot decide the final DIN: commit confirms the same RxCUI and reads the returned presentation', async () => {
         const get = { ...discovered, din: '00000010' };
         const post = { ...discovered, din: '00000020' };
@@ -234,6 +261,43 @@ describe('product completion transactions', () => {
             const after = apply(result.item!, result.document);
             expect(after).toContain('Medication synthetic_ingredient:');
             expect(after).toContain('900018 2026-10-05 00012348');
+        }
+    );
+
+    test.each([
+        ['tyl 25mg|', 'Medication synthetic_ingredient:'],
+        ['Medication tyl 25 MG|', 'Medication synthetic_ingredient:'],
+        ['Medication tyl 25mg| : route PO', 'Medication synthetic_ingredient: route PO'],
+        ['Medication Draft: tyl 25mg| dose 3mg', 'Medication synthetic_ingredient: dose 3mg'],
+        ['Medication Draft: dose 3mg, tyl 25 mg|, route PO', 'Medication synthetic_ingredient: dose 3mg,  route PO'],
+        ['Patient A: age 42, condition Demo\r\n  tyl 25mg|\r\nshow P', '  Medication synthetic_ingredient:']
+    ])('replaces the complete temporary name and strength in %s', async (draft, line) => {
+        const result = await complete(draft, async url => {
+            expect(url.pathname).toBe('/default-product');
+            expect(url.searchParams.get('q')).toBe('tyl');
+            expect(url.searchParams.get('strength')).toBe('25 mg');
+            return discovery('tyl');
+        }, { ...options, defaultProducts: {} });
+        expect(result.item).toBeDefined();
+        const edited = apply(result.item!, result.document);
+        expect(edited.split(/\r?\n/)).toContain(line);
+        expect(edited).not.toMatch(/\btyl\b/i);
+        const parsed = await parseHelper<Model>(result.services.ClinicalDsl)(edited);
+        expect(parsed.parseResult.parserErrors).toEqual([]);
+        expect(parsed.parseResult.value.medication[0].amount).toBe(draft.includes('dose 3mg') ? 3 : undefined);
+    });
+
+    test.each(['Patient tyl 25 mg|', 'Plan P: prescribe tyl 25mg| for A',
+        'Medication Draft: dose 25mg|', 'Medication Draft: strength 25 mg|',
+        'Medication Draft: doseForm tyl 25mg|', 'tyl 0 mg|', 'tyl 25mg|/5ml',
+        '// tyl 25mg|', 'Medication ty|l 25mg', 'Medication Draft: frequency tyl 25mg|',
+        'Medication tyl 25mg|/5ml', 'Medication tyl 25mg/5ml|', 'Medication tyl 25mg| 300mg',
+        'Medication tyl 25mg 300mg|', 'Medication tyl 25mg| - 50mg', 'tyl 25\nmg|'])(
+        'a product strength search cannot consume unrelated text in %s', async draft => {
+            const mock = vi.fn(async () => discovery('tyl'));
+            const result = await complete(draft, mock, { ...options, defaultProducts: {} });
+            expect(result.item).toBeUndefined();
+            expect(mock).not.toHaveBeenCalled();
         }
     );
 

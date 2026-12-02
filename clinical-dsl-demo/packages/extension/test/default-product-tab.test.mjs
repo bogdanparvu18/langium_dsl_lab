@@ -228,3 +228,20 @@ test('moving to a new document revision cancels the background catalog request',
     await pending;
     assert.equal(h.patches.length, 0);
 });
+
+test('native Tab checks the exact mass typed on the document before applying a catalog completion', async () => {
+    const configured = { defaultProducts: { Example: product } };
+    const item = { ...product, presentation: { strength: '500 mg', routes: ['ORAL'] } };
+    for (const text of ['ex 0.5 g', 'ex 500 mg', 'ex 500mg']) {
+        const h = setup(text, configured, item);
+        await h.press();
+        assert.equal(h.patches.length, 1, text);
+        assert.ok(h.document.getText().includes('Medication acetaminophen:'));
+        assert.ok(!h.document.getText().includes(text));
+    }
+    const wrong = setup('ex 300 mg', configured, item);
+    await wrong.press();
+    assert.equal(wrong.patches.length, 0);
+    assert.equal(wrong.document.getText(), 'ex 300 mg');
+    assert.equal(wrong.calls.at(-1)[0], 'tab');
+});

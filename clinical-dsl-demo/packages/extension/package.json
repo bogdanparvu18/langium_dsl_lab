@@ -84,10 +84,7 @@
                 "clinicalDsl.rxnorm.defaultProducts": {
                     "type": "object",
                     "scope": "resource",
-                    "default": {
-                        "Tylenol": { "rxcui": "209459", "din": "00559407", "substances": ["acetaminophen"], "default": true },
-                        "aspirin": { "rxcui": "198471", "din": "02150336", "substances": ["aspirin"] }
-                    },
+                    "default": {},
                     "additionalProperties": {
                         "type": "object",
                         "required": ["rxcui", "din"],
