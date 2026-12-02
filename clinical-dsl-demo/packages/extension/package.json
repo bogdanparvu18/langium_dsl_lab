@@ -79,7 +79,24 @@
                     "type": "boolean",
                     "default": true,
                     "scope": "resource",
-                    "description": "Suggest RxNorm products from a typed prefix such as aspi on a new line or in a Medication declaration. Requires the local Scala product-search service."
+                    "description": "Complete a medication from an ingredient or brand prefix using the local RxNorm and Canadian product catalogs."
+                },
+                "clinicalDsl.rxnorm.defaultProducts": {
+                    "type": "object",
+                    "scope": "resource",
+                    "default": {},
+                    "additionalProperties": {
+                        "type": "object",
+                        "required": ["rxcui", "din"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "rxcui": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                            "din": { "type": "string", "pattern": "^[0-9]{8}$" },
+                            "substances": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "minLength": 1 }, "description": "Canonical RxNorm active ingredient names used for prefix completion. The local service verifies these names against the selected product." },
+                            "default": { "type": "boolean", "description": "Use this presentation on an empty Medication declaration when multiple shortcuts are configured." }
+                        }
+                    },
+                    "description": "Optional preferences for exact RxCUI and Canadian DIN pairs. Other ingredient and brand prefixes are looked up in the imported catalogs automatically."
                 },
                 "clinicalDsl.rxnorm.searchUrl": {
                     "type": "string",
@@ -134,6 +151,11 @@
             }
         },
         "keybindings": [
+            {
+                "key": "tab",
+                "command": "clinical-dsl.product.applyDefault",
+                "when": "editorTextFocus && editorLangId == clinical-dsl && clinicalDsl.canApplyDefaultProduct && !editorReadonly && !editorTabMovesFocus && !inSnippetMode"
+            },
             {
                 "command": "clinical-dsl.contextHelp",
                 "key": "shift+/",

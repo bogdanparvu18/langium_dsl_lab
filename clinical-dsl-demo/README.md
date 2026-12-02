@@ -15,7 +15,7 @@ Plan DemoPlan: prescribe aspirin, for DemoPatient
 show DemoPlan
 ```
 
-This is a syntax example, not a treatment recommendation. `15 mg` is the administered amount; `325 mg` is the product strength. `route` and `frequency` are required. Supply both `strength` and `doseForm`, or omit both.
+This is a syntax example. `15 mg` is the administered amount and `325 mg` is the product strength. A complete medication needs dose, route and frequency. For an unbound medication, supply `strength` and `doseForm` together. An exact product can supply its dose form, allowing strength to appear on its own.
 
 In a writable `.clinical` editor:
 
@@ -25,9 +25,25 @@ In a writable `.clinical` editor:
 
 The command is **Clinical DSL: Context Help (?)** in the Command Palette. Its default keybinding is **Shift+/**; on other keyboard layouts, rebind that command in Keyboard Shortcuts. The shortcut consumes the key without inserting `?`: it is editor help, not part of the grammar, saved document, or JSON sent to Scala. A question mark pasted into the source is not automatically removed and can cause a syntax error.
 
-Medication and plan keywords and their supported values accept mixed case; units, routes and frequency values are normalized for downstream processing. The patient declaration keeps its existing structure. For RxNorm lookup, type a prefix such as `aspi` on a new declaration line, or type `Medication MorningMedication: aspi` to keep your own alias. Choose a product from the local catalog and press **Tab**. The editor writes its full RxNorm name and numeric RxCUI together. Confirm the Canadian DIN to retrieve its Health Canada monograph. When the Scala service can identify an applicable dosage passage, the editor inserts an editable dose and frequency in the same Medication declaration. Langium marks edits outside the source passage on the affected field. Scala repeats the check during final resolution. See [RxNorm product autocomplete](RXNORM-AUTOCOMPLETE.md) for setup, behavior, and the JSON contract.
+Medication and plan keywords and their supported values accept mixed case. Units, routes and frequencies are normalized for downstream processing. The patient declaration keeps its existing structure.
 
-Existing documents without an explicit product binding retain the original bridge contract. New selections export `productBinding: { rxcui, display, release }`, with the release taken from configuration; the matching Scala bridge emits request schema `2` with policy `explicit-product-v1`. The bridge still exports the plans selected by `show`, preserving source positions. Incomplete medication nodes have optional fields in the generated TypeScript AST; validation blocks preview/export until required fields are supplied. The search service creates its prefix index over the existing imported data; no RxNorm reimport is needed.
+Type an ingredient or brand prefix on a new line in a trusted VS Code workspace. Type `ibu` or `tyl` to search by name alone. To request a particular product strength, type `tyl 500mg` or `aspirin 500 mg` on a new line. The number in this search identifies the strength of the product. Once the local service verifies the product and its source, the editor previews the declaration. Press **Tab** to insert it as editable text. The Medication name comes from the product’s RxNorm ingredients. Existing same-file Plan references follow a renamed declaration.
+
+For `tyl 500mg`, the Tylenol 500 mg tablet and its July 2024 monograph yield
+
+```text
+Medication acetaminophen: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
+```
+
+For `aspirin 500 mg`, the verified 500 mg tablet and its monograph yield
+
+```text
+Medication aspirin: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
+```
+
+Its dose and frequency come from the adult pain and fever passage on page 57 for Aspirin Extra Strength. The source specifies one or two tablets per dose and a maximum of eight tablets daily. [Aspirin monograph, revised November 18, 2026](https://pdf.hres.ca/dpd_pm/00086743.PDF#page=57).
+
+The local catalog supplies route and strength. The verified monograph supplies dose and frequency when a single supported passage applies. Review and edit the fields inline. Hover over **Product Details** below the declaration for the exact product and source. The two generated source comments above the line preserve the binding and PDF revision across save, reopen and export. Langium checks edited dose and frequency, and Scala repeats the check during final resolution. [Configuration, source handling and bridge contract](RXNORM-AUTOCOMPLETE.md).
 
 ## Executive summary
 
@@ -140,7 +156,7 @@ Medication DemoMedication: dose 2.5 mg, route PO, frequency PRN
 medication DemoMedication: frequency prn, route po, dose 2.5mg
 ```
 
-Use only one declaration with a given medication name in a document; names that differ only in letter case are duplicates. The `dose` label is optional for compatibility with existing files. Commas between medication and plan fields are optional. A space between a numeric value and its unit is optional. The validators require a positive finite dose and require `strength` and `doseForm` together when supplied. Completion examples such as `1`, `2.5`, and `10` are syntax suggestions, not a clinical dose list.
+Use only one declaration with a given medication name in a document; names that differ only in letter case are duplicates. The `dose` label is optional for compatibility with existing files. Commas between medication and plan fields are optional. A space between a numeric value and its unit is optional. The validators require a positive finite dose. For an unbound medication they require `strength` and `doseForm` together when either is supplied. Completion examples such as `1`, `2.5`, and `10` are syntax suggestions, not a clinical dose list.
 
 | Field | Supported syntax |
 | --- | --- |
@@ -150,12 +166,11 @@ Use only one declaration with a given medication name in a document; names that 
 | Dose form | Unquoted words such as `Oral Tablet` or `Metered Dose Inhaler`; use quotes for values containing other field keywords or ending in `Dose`. |
 | Route | `PO`, `IV`, `IM`, `SC`, `PR`, `SL`, `BUCC`. |
 | Frequency | `QD`, `BID`, `TID`, `QID`, `PRN`, or an hourly interval such as `6H`, `Q6H` or `4-6H PRN`. |
-| RxCUI | `rxcui "900001"` (syntax-only identifier example); quoted positive digits, at most 20. |
-| Product | `product "aspirin synthetic product"` (fixture label). Tab inserts the full selected name and its RxCUI together. |
+| Legacy inline product binding | Existing orders can still contain the pair `product "aspirin synthetic product" rxcui "900001"` (fictional example). New defaults store the exact identity above the declaration. |
 
 Supported units are normalized to lowercase, while routes and frequencies are normalized to uppercase before projection. Strengths such as `160MG/5ML` and `160 mg / 5 ml` become `160 mg/5 ml`. Product strength and dose form are distinct from the administered dose. Normalization does not rewrite the user's document.
 
-An explicit product binding makes the Medication name a local alias for the selected product. Plan references continue to use that alias. Scala checks the ID and full product name against the release configured in `clinicalDsl.rxnorm.release`. Files created by earlier versions can still specify an explicit release. Choosing a product again updates the declaration to the current syntax. Product autocomplete supplies the binding, not an administered dose or frequency. Binding fields are available in the colon syntax.
+The Medication identifier is the name used by Plan references. On default completion the editor derives it from the exact product’s RxNorm ingredient names. Scala checks the saved product ID and canonical display against the RxNorm release and checks the Canadian DIN and PDF revision for a pinned monograph. Set an optional priority product in `clinicalDsl.rxnorm.defaultProducts` when a workspace needs a specific RxCUI and DIN. Other products are discovered automatically.
 
 ### 3.4 Plans and typed cross-references
 
@@ -385,7 +400,7 @@ For AST export tests, follow the [Scala repository README](https://github.com/bo
 
 - The JavaScript CLI prints all plan/patient summaries. The editor and Scala bridge use `show` to select plans.
 - Grammar validation is structural, not a clinical dose-safety check.
-- The extension can resolve terminology through the companion Scala CLI and local PostgreSQL RxNorm database. Resolution runs on save or an explicit command; contextual help and completion are local editor features.
+- The extension can resolve terminology through the companion Scala CLI and local PostgreSQL RxNorm database. Resolution runs on save or an explicit command. Contextual help and grammar completion work locally. Applying a product default requires the local Scala service.
 - The JSON contract retains separate administered dose and product-strength fields. Changing the surface syntax does not change the Scala schema or require importing the terminology database again.
 
 See [COLON-HELP.md](COLON-HELP.md) for the syntax/help change and the [Scala README](https://github.com/bogdanparvu18/scala-testing-lab#10-vs-code-extension-workflow) for resolver configuration.

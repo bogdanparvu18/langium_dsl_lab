@@ -1,15 +1,58 @@
 import { AstUtils, CstUtils, GrammarUtils, type AstNode, type CstNode } from 'langium';
 import type { LangiumServices } from 'langium/lsp';
 import { isMedication } from './generated/ast.js';
+import { qualifiedProductSearch } from './rxnorm-product-search.js';
 import type { ProductCompletionTarget } from './rxnorm-product-completion.js';
 
 type Parsers = Pick<LangiumServices['parser'], 'LangiumParser' | 'Lexer'>;
 const declarations = new Set(['patient', 'Patient', 'medication', 'plan', 'show']);
+const afterStrength = new Set([':', ',', 'dose', 'strength', 'doseForm', 'route', 'frequency', 'product', 'rxcui', 'rxnormRelease']);
 
-/** Locate only the word or quoted value that accepting a catalog suggestion may replace. */
+/** A strength after a search word narrows the catalog lookup. The temporary
+ * qualifier is part of the same edit, never an administered dose in the order. */
 export function findProductTarget(text: string, offset: number, model: AstNode, parsers: Parsers): ProductCompletionTarget | undefined {
-    const { tokens, errors } = parsers.Lexer.tokenize(text);
+    const lexed = parsers.Lexer.tokenize(text);
+    const { tokens } = lexed;
     const index = tokens.findIndex(t => t.startOffset < offset && offset <= t.endOffset! + 1);
+    const next = tokens[index + 1];
+    if (index >= 2 && tokens[index].endOffset! + 1 === offset &&
+        (!next || next.startLine !== tokens[index].endLine || afterStrength.has(next.tokenType.name))) {
+        const word = tokens[index - 2];
+        if (word.tokenType.name === 'ID' && qualifiedProductSearch(text.slice(word.startOffset, offset)) &&
+            word.startLine === tokens[index].endLine) {
+            // Parse the underlying name/bare-word search at its original offsets. All
+            // ordinary context restrictions and unaffected fields still apply.
+            const nameEnd = word.endOffset! + 1;
+            const masked = text.slice(0, nameEnd) + ' '.repeat(offset - nameEnd) + text.slice(offset);
+            const parsed = parsers.LangiumParser.parse(masked);
+            const target = wordTarget(masked, nameEnd, parsed.value, parsers);
+            if (target && ['standalone', 'name', 'bare'].includes(target.kind) && target.start === word.startOffset) {
+                return { ...target, end: offset };
+            }
+        }
+    }
+    // Moving the caret into the name must not apply an unqualified choice while
+    // leaving the typed strength in the document as a stray dose.
+    if (index >= 0 && tokens[index].tokenType.name === 'ID' &&
+        /^[ \t]+[0-9]/.test(text.slice(tokens[index].endOffset! + 1))) return undefined;
+    return wordTarget(text, offset, model, parsers, lexed, index);
+}
+
+/** Locate the word or quoted value that accepting a catalog suggestion may replace. */
+function wordTarget(text: string, offset: number, model: AstNode, parsers: Parsers,
+    lexed = parsers.Lexer.tokenize(text),
+    index = lexed.tokens.findIndex(t => t.startOffset < offset && offset <= t.endOffset! + 1)): ProductCompletionTarget | undefined {
+    const { tokens, errors } = lexed;
+    // Offer a single configured default after a completely empty Medication colon.
+    const empty = /[: \t]/.test(text[offset - 1] ?? '') && AstUtils.streamContents(model).filter(isMedication).find(med => {
+        const node = med.$cstNode;
+        if (!node || !med.name || med.rxcui || node.offset >= offset) return false;
+        const significant = CstUtils.flattenCst(node).filter(t => !t.hidden).toArray();
+        const colon = significant.at(-1);
+        return significant.length === 3 && colon?.text === ':' && colon.end <= offset &&
+            /^[ \t]*$/.test(text.slice(colon.end, offset)) && !errors.some(e => e.offset < offset);
+    });
+    if (empty) return { kind: 'empty', start: offset, end: offset, medication: empty };
     if (index < 0) return undefined; // Whitespace and comments are hidden by the lexer.
     const token = tokens[index];
     const start = token.startOffset;

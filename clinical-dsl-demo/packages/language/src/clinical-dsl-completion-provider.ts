@@ -1,4 +1,4 @@
-import { AstUtils, CstUtils, GrammarAST, GrammarUtils, type AstNode, type CstNode, type LangiumDocument, type MaybePromise } from 'langium';
+import { AstUtils, CstUtils, GrammarAST, GrammarUtils, type AstNode, type CstNode, type LangiumDocument, type MaybePromise, URI } from 'langium';
 import {
     DefaultCompletionProvider,
     type CompletionAcceptor,
@@ -9,10 +9,13 @@ import {
 
 import { DEMO_AMOUNT_OPTIONS } from './clinical-dsl-presets.js';
 import { isMedication, isPlan } from './generated/ast.js';
-import { CancellationTokenSource, CompletionItemKind, type CancellationToken, type CompletionParams, type CompletionList, type Connection, type InitializeParams } from 'vscode-languageserver';
+import { CancellationTokenSource, CompletionItemKind, LSPErrorCodes, ResponseError, type CancellationToken, type CompletionItem, type CompletionParams, type CompletionList, type Connection, type InitializeParams } from 'vscode-languageserver';
 import { RxNormProductSearch, searchOptions } from './rxnorm-product-search.js';
-import { productCompletion } from './rxnorm-product-completion.js';
+import { productCompletion, type ProductCompletionTarget } from './rxnorm-product-completion.js';
 import { findProductTarget } from './rxnorm-completion-target.js';
+
+type ProductCursor = { document: LangiumDocument; version: number; target: ProductCompletionTarget; prefix: string };
+type DefaultProductRequest = CompletionParams & { version: number; commit?: boolean; expectedRxcui?: string };
 
 /** Fictional items for testing the editor, NOT a clinical formulary. */
 const MEDICATION_CATALOG: ReadonlyArray<{
@@ -30,8 +33,13 @@ export class ClinicalDslCompletionProvider extends DefaultCompletionProvider {
     private readonly parsers: LangiumServices['parser'];
     private readonly connection?: Connection;
     private readonly documents;
+    private readonly references;
+    private readonly index;
+    private readonly lock;
+    private readonly nativeRequests = new Set<string>();
     private rxnormOptions: unknown;
     private resourceConfiguration = false;
+    private defaultOnTab = false;
     private configurationEpoch = 0;
     private sequence = 0;
     private readonly requests = new Map<string, number>();
@@ -42,10 +50,37 @@ export class ClinicalDslCompletionProvider extends DefaultCompletionProvider {
         this.parsers = services.parser;
         this.connection = services.shared.lsp.Connection;
         this.documents = services.shared.workspace.LangiumDocuments;
+        this.references = services.references.References;
+        this.index = services.shared.workspace.IndexManager;
+        this.lock = services.shared.workspace.WorkspaceLock;
         this.connection?.onNotification('clinical-dsl/configureRxNormSearch', options => this.configureRxNorm(options));
-        // Langium completion holds a workspace read lock. Release a pending HTTP
-        // search immediately when ANY document needs rebuilding under its write lock.
-        const cancelPending = () => { for (const source of this.pending.values()) source.cancel(); };
+        this.connection?.onRequest('clinical-dsl/defaultProductAt', async (params: DefaultProductRequest, token) => {
+            if (!this.defaultOnTab || !params?.textDocument?.uri || !params.position ||
+                (params.commit !== undefined && typeof params.commit !== 'boolean') ||
+                (params.expectedRxcui !== undefined && !/^[1-9][0-9]{0,19}$/.test(params.expectedRxcui))) return null;
+            const uri = URI.parse(params.textDocument.uri);
+            const cursor = await this.lock.read(async () => {
+                const doc = this.documents.getDocument(uri);
+                return doc && doc.textDocument.version === params.version && !token.isCancellationRequested
+                    ? this.productCursor(doc, params) : undefined;
+            });
+            if (!cursor) return null;
+            // The catalog and monograph may be cold. Hold no workspace lock during either HTTP request.
+            const result = await this.getProductCompletion(cursor, params, token, params);
+            if (result?.externalReference) {
+                throw new ResponseError(LSPErrorCodes.RequestFailed,
+                    'Another file prescribes this Medication. Rename it across the workspace before applying a different substance.',
+                    { reason: 'externalMedicationReferences' });
+            }
+            return result?.item ?? null;
+        });
+        // Standard Langium completion owns a read lock. Cancel it for any writer; native lookups recheck
+        // the global index at completion and can continue while another document changes.
+        const cancelPending = ({ document }: { document: { uri: string } }) => {
+            for (const [uri, source] of this.pending) {
+                if (!this.nativeRequests.has(uri) || uri === document.uri) source.cancel();
+            }
+        };
         services.shared.workspace.TextDocuments.onDidChangeContent(cancelPending);
         services.shared.workspace.TextDocuments.onDidOpen(cancelPending);
         services.shared.workspace.TextDocuments.onDidClose(cancelPending);
@@ -53,6 +88,7 @@ export class ClinicalDslCompletionProvider extends DefaultCompletionProvider {
 
     protected override initialize(params: InitializeParams): void {
         super.initialize(params);
+        this.defaultOnTab = params.initializationOptions?.defaultProductOnTab === true;
         this.resourceConfiguration = params.capabilities.workspace?.configuration === true;
         this.configureRxNorm(params.initializationOptions?.rxnormSearch);
     }
@@ -65,32 +101,47 @@ export class ClinicalDslCompletionProvider extends DefaultCompletionProvider {
     }
 
     override async getCompletion(document: LangiumDocument, params: CompletionParams, cancelToken?: CancellationToken): Promise<CompletionList | undefined> {
+        const syntax = await this.getSyntaxCompletion(document, params, cancelToken);
+        if (this.defaultOnTab || cancelToken?.isCancellationRequested) return syntax;
+        const cursor = this.productCursor(document, params);
+        const product = cursor && await this.getProductCompletion(cursor, params, cancelToken);
+        if (!product) return syntax;
+        const items = syntax?.items ?? [];
+        if (!product.item) return { items, isIncomplete: true };
+        return { isIncomplete: true, items: product.empty ? [product.item, ...items] : [product.item] };
+    }
+
+    private productCursor(document: LangiumDocument, params: CompletionParams): ProductCursor | undefined {
+        const offset = document.textDocument.offsetAt(params.position);
+        const text = document.textDocument.getText();
+        const target = findProductTarget(text, offset, document.parseResult.value, this.parsers);
+        if (!target) return undefined;
+        const quoted = target.kind === 'rxcui' || target.kind === 'product';
+        return { document, target, version: document.textDocument.version, prefix: text.slice(target.start + (quoted ? 1 : 0), offset) };
+    }
+
+    private async getProductCompletion(cursor: ProductCursor, params: CompletionParams, cancelToken?: CancellationToken, native?: DefaultProductRequest)
+        : Promise<{ item?: CompletionItem; empty?: boolean; externalReference?: boolean } | undefined> {
+        const { document, version, prefix, target } = cursor;
         const uri = document.uri.toString();
         const request = ++this.sequence;
         const epoch = this.configurationEpoch;
-        const version = document.textDocument.version;
         this.pending.get(uri)?.cancel();
         const cancellation = new CancellationTokenSource();
         const subscription = cancelToken?.onCancellationRequested(() => cancellation.cancel());
         if (cancelToken?.isCancellationRequested) cancellation.cancel();
         this.pending.set(uri, cancellation);
+        if (native) this.nativeRequests.add(uri);
+        else this.nativeRequests.delete(uri);
         this.requests.set(uri, request);
         const current = () => !cancellation.token.isCancellationRequested && this.requests.get(uri) === request &&
             this.configurationEpoch === epoch && document.textDocument.version === version &&
             (this.documents.getDocument(document.uri)?.textDocument.version ?? version) === version;
         try {
-            const syntax = await this.getSyntaxCompletion(document, params, cancellation.token);
             if (!current()) return undefined;
-            const offset = document.textDocument.offsetAt(params.position);
-            const text = document.textDocument.getText();
-            const target = findProductTarget(text, offset, document.parseResult.value, this.parsers);
-            if (!target) return syntax;
-            const result = syntax ?? { isIncomplete: true, items: [] };
-            const quoted = target.kind === 'rxcui' || target.kind === 'product';
-            const prefix = text.slice(target.start + (quoted ? 1 : 0), offset);
+            const result = {};
             // Re-request as a prefix grows, including after an empty/too-short result.
-            result.isIncomplete = true;
-            if (prefix.length < 2) return result;
+            if (prefix.length < 2 && target.kind !== 'empty') return result;
             let configured = this.rxnormOptions;
             if (this.resourceConfiguration && this.connection) {
                 let timer: ReturnType<typeof setTimeout> | undefined;
@@ -108,22 +159,45 @@ export class ClinicalDslCompletionProvider extends DefaultCompletionProvider {
                     ]);
                     if (!current()) return undefined;
                     if (!settings) return result;
-                    configured = { enabled: settings?.searchEnabled, url: settings?.searchUrl, release: settings?.release };
+                    configured = { enabled: settings?.searchEnabled, url: settings?.searchUrl, release: settings?.release, defaultProducts: settings?.defaultProducts };
                 } catch { return current() ? result : undefined; }
                 finally { if (timer) clearTimeout(timer); listener?.dispose(); }
             }
             const options = searchOptions(configured);
             if (!options || !current()) return result;
-            const products = await this.productSearch.search(prefix, options, cancellation.token);
+            const product = await this.productSearch.search(prefix, options, cancellation.token, target.kind === 'empty' ? target.medication.name : undefined,
+                !!native && native.commit !== false, native?.expectedRxcui);
             if (!current()) return undefined;
-            const items = products.items.flatMap((product, index) => {
-                const item = productCompletion(document, target, product, prefix, index);
-                return item ? [item] : [];
+            if (!product || (!native && product.lookupMode === 'catalog' && !product.regimenVerified)) return result;
+            const finish = (live: ProductCursor) => {
+                if (!current() || live.version !== version || live.target.kind !== target.kind || live.prefix !== prefix ||
+                    live.target.start !== target.start || live.target.end !== target.end) return undefined;
+                const globalNames = this.index.allElements('Medication').filter(e => e.documentUri.toString() !== uri).map(e => e.name);
+                const binding = live.target;
+                const item = productCompletion(live.document, binding, product, prefix, globalNames);
+                const alias: string | undefined = item?.command?.arguments?.[0]?.alias;
+                if (alias && binding.kind !== 'standalone' && alias.toLowerCase() !== binding.medication.name.toLowerCase()) {
+                    // Never leave another document pointing at the old name.
+                    const original = AstUtils.streamContents(live.document.parseResult.value).filter(isMedication)
+                        .find(med => med.$cstNode?.offset === binding.medication.$cstNode?.offset);
+                    if (original && this.references.findReferences(original, {}).some(ref => ref.sourceUri.toString() !== uri)) {
+                        return { externalReference: true };
+                    }
+                }
+                return item ? { item, empty: binding.kind === 'empty' } : result;
+            };
+            if (!native) return finish(cursor);
+            return await this.lock.read(async () => {
+                const latest = this.documents.getDocument(document.uri);
+                const live = latest && latest.textDocument.version === version && this.productCursor(latest, params);
+                return live ? finish(live) : undefined;
             });
-            return { ...result, items: [...items, ...result.items] };
         } finally {
             if (this.requests.get(uri) === request) this.requests.delete(uri);
-            if (this.pending.get(uri) === cancellation) this.pending.delete(uri);
+            if (this.pending.get(uri) === cancellation) {
+                this.pending.delete(uri);
+                this.nativeRequests.delete(uri);
+            }
             subscription?.dispose();
             cancellation.dispose();
         }
@@ -212,6 +286,7 @@ export class ClinicalDslCompletionProvider extends DefaultCompletionProvider {
             assignment?.feature === 'name' &&
             rule?.name === 'Medication'
         ) {
+            if (this.defaultOnTab) return;
             for (const item of MEDICATION_CATALOG) {
                 acceptor(context, {
                     label: item.name,

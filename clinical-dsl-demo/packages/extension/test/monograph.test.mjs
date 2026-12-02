@@ -177,3 +177,67 @@ test('a concurrent source change during download cannot overwrite a different co
     assert.equal(h.document.getText(), other + selected);
     assert.equal(h.editBatches.length, 0);
 });
+
+const compact = `// @rxnorm Morning ${bound.rxcui} ${release} 00012345 "${bound.display}"\nMedication Morning:`;
+const compactFields = ' dose 20 mg route PO frequency 4-6H PRN strength 20 mg';
+
+test('configured RxNorm and DIN fill four compact fields in one transaction without a picker', async t => {
+    const h = await harness(t, { info: { regimenSuggestions: [suggestion] } });
+    h.edit(compact);
+    await h.accept({ din: '00012345' });
+    assert.equal(h.picks.length, 0);
+    assert.equal(h.requests.at(-1).query.din, '00012345');
+    assert.equal(h.editBatches.length, 1);
+    assert.equal(h.document.getText().split('\n').at(-1), 'Medication Morning:' + compactFields);
+    assert.match(h.document.getText(), /@monograph Morning 900001 2026-10-05 00012345 /);
+    assert.equal(h.notices.length, 0);
+    assert.equal(h.opened.length, 0);
+    h.edit(h.document.getText().replace('dose 20 mg', 'dose 18 mg').replace('4-6H PRN', '6H PRN'));
+    const edited = h.document.getText();
+    await h.reopen();
+    assert.equal(h.picks.length, 0);
+    assert.equal(h.document.getText(), edited);
+});
+
+test('ineligible compact DIN and changed identity during lookup cannot pick a different product', async t => {
+    const wrongDin = await harness(t);
+    wrongDin.edit(compact.replace('00012345', '00012347'));
+    await wrongDin.accept({ din: '00012347' });
+    assert.deepEqual(wrongDin.requests.map(request => request.path), ['/canadian-products']);
+    assert.equal(wrongDin.picks.length, 0);
+    assert.match(wrongDin.warnings.at(-1), /default DIN 00012347/);
+    const changed = await harness(t, { info: { regimenSuggestions: [suggestion] },
+        duringPost: ({ edit }) => edit(compact.replace('00012345', '00012346')) });
+    changed.edit(compact);
+    await changed.accept({ din: '00012345' });
+    assert.equal(changed.editBatches.length, 0);
+});
+
+test('an unavailable PDF leaves only supported Canadian catalog fields on a compact order', async t => {
+    for (const info of [{ status: 'unavailable' }, { regimenSuggestions: [] }]) {
+        const h = await harness(t, { info });
+        h.edit(compact);
+        await h.accept({ din: '00012345' });
+        assert.equal(h.document.getText().split('\n').at(-1), 'Medication Morning: route PO strength 20 mg');
+        assert.equal(h.picks.length, 0);
+        assert.equal(h.opened.length, 0);
+    }
+});
+
+test('compact defaults keep catalog strength distinct from the administered dose', async t => {
+    const candidates = { release, rxcui: bound.rxcui, rxnormDisplay: bound.display, items };
+    const h = await harness(t, { candidates, info: { regimenSuggestions: [{ ...suggestion, dose: '40 mg' }] } });
+    h.edit(compact);
+    await h.accept({ din: '00012345' });
+    assert.match(h.document.getText(), /dose 40 mg route PO frequency 4-6H PRN strength 20 mg$/);
+});
+
+test('unknown or ambiguous catalog data leaves its inline field empty', async t => {
+    const invalid = { ...items[0], routes: ['ORAL', 'RECTAL'], strength: '20 mg frequency 6H' };
+    const candidates = { release, rxcui: bound.rxcui, rxnormDisplay: bound.display, items: [invalid] };
+    const h = await harness(t, { candidates, info: { regimenSuggestions: [] } });
+    h.edit(compact);
+    await h.accept({ din: '00012345' });
+    assert.equal(h.document.getText().split('\n').at(-1), 'Medication Morning:');
+    assert.match(h.notices.at(-1), /route or strength/);
+});

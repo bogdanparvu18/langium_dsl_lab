@@ -1,5 +1,8 @@
 import * as vscode from 'vscode';
+import { registerSubstancePreview } from './substance-preview.js';
+import { registerDefaultProductTab } from './default-product-tab.js';
 import { registerMonographs } from './monograph.js';
+import { registerProductDetails } from './product-details.js';
 import { registerContextHelp } from './context-help.js';
 import * as path from 'node:path';
 import { registerRxNorm } from './rxnorm.js';
@@ -35,13 +38,17 @@ function rxnormSearchConfiguration() {
     return {
         enabled: config.get<boolean>('searchEnabled', true),
         url: config.get<string>('searchUrl', 'http://127.0.0.1:8765'),
-        release: config.get<string>('release', '2026-10-05')
+        release: config.get<string>('release', '2026-10-05'),
+        defaultProducts: config.get('defaultProducts')
     };
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
     registerContextHelp(context);
-    registerMonographs(context);
+    const passageChanged = new vscode.EventEmitter<void>();
+    context.subscriptions.push(passageChanged);
+    registerMonographs(context, () => passageChanged.fire());
+    registerProductDetails(context, passageChanged.event);
     const rxnorm = registerRxNorm(context);
     const serverModule = context.asAbsolutePath(path.join('out', 'language', 'main.cjs'));
     const debugOptions = {
@@ -55,7 +62,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         'clinical-dsl', 'Clinical DSL', serverOptions,
         {
             documentSelector: [{ scheme: '*', language: 'clinical-dsl' }],
-            initializationOptions: () => ({ rxnormSearch: rxnormSearchConfiguration(), monographValidation: vscode.workspace.isTrusted })
+            initializationOptions: () => ({ rxnormSearch: rxnormSearchConfiguration(), defaultProductOnTab: true, monographValidation: vscode.workspace.isTrusted })
         }
     );
     client = languageClient;
@@ -193,6 +200,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     await languageClient.start();
     started = true;
+    let dismissPreview: (() => void) | undefined;
+    const lookup = registerDefaultProductTab(context, (params, token) => languageClient.sendRequest('clinical-dsl/defaultProductAt', params, token),
+        () => dismissPreview?.());
+    dismissPreview = registerSubstancePreview(context, lookup);
     refresh.fire();
 }
 

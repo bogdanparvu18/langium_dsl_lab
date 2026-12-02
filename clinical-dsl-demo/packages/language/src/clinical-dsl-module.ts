@@ -1,4 +1,5 @@
 import { type Module, inject } from 'langium';
+import { createClinicalDslParser } from './clinical-dsl-parser.js';
 import { ClinicalDslValueConverter } from './clinical-dsl-value-converter.js';
 import { ClinicalDslLexer, ClinicalDslTokenBuilder } from './clinical-dsl-token-builder.js';
 import { ClinicalDslScopeProvider } from './clinical-dsl-scope-provider.js';
@@ -40,6 +41,7 @@ export const ClinicalDslModule:
         PartialLangiumServices & ClinicalDslAddedServices
     > = {
         parser: {
+            LangiumParser: createClinicalDslParser,
             ValueConverter: () => new ClinicalDslValueConverter(),
             TokenBuilder: () => new ClinicalDslTokenBuilder(),
             Lexer: services => new ClinicalDslLexer(services)

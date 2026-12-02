@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { monographIssueRange, readMonographSource, type Medication } from 'clinical-dsl-language';
+import { monographIssueRange, readMonographSource, readProductReference, type Medication } from 'clinical-dsl-language';
 import { parseClinicalDocument } from './context-help.js';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -122,6 +122,8 @@ function checkExportBindings(request: Request, release: string) {
             (binding && binding.release !== (medication.rxnormRelease ?? release))) {
             throw new Error('The RxNorm exporter did not preserve the medication selection. Update the Scala bridge and retry.');
         }
+        const reference = readProductReference(medication);
+        if (reference.status === 'invalid') throw new Error(reference.message);
         const selected = readMonographSource(medication);
         if (selected.status === 'invalid') throw new Error(selected.message);
         const source = selected.status === 'selected' ? selected.source : undefined;
@@ -129,6 +131,9 @@ function checkExportBindings(request: Request, release: string) {
             (source && (source.release !== release || request.schemaVersion !== '3' ||
                 request.policyVersion !== 'explicit-monograph-v1'))) {
             throw new Error('The exported monograph source differs from the saved Medication. Check the Scala bridge and configured release.');
+        }
+        if (medication.productStrength !== mention.productStrength || medication.doseForm !== mention.doseForm) {
+            throw new Error('The exporter did not preserve the product strength or dose form in the saved Medication.');
         }
         if (medication.amount !== mention.dose?.amount || medication.unit !== mention.dose?.unit ||
             medication.frequency !== mention.frequency || medication.route !== mention.route) {

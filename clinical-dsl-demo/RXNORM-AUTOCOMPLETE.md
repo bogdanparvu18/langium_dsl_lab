@@ -1,143 +1,78 @@
-# RxNorm product autocomplete
+# Apply a default RxNorm product with Tab
 
-The editor can search the locally imported RxNorm release while a Medication declaration is incomplete. The suggestion label shows the complete product name; its details identify the RxCUI and type. Choosing a suggestion with **Tab** writes the complete product name and its RxCUI into the document, so it survives saving, reopening, and AST export.
+Type an ingredient or brand prefix on a new line in a trusted VS Code workspace. Type `ibu` or `tyl` to search by name alone. To request a particular product strength, type `tyl 500mg` or `aspirin 500 mg` on a new line. The number in this search identifies the strength of the product. Once the local service verifies the product and its source, the editor previews the declaration. Press **Tab** to insert it as editable text. The Medication name comes from the product’s RxNorm ingredients. Existing same-file Plan references follow a renamed declaration.
 
-Search returns **SCD** (semantic clinical drug) and **SBD** (semantic branded drug) products. A bare ingredient match such as `aspirin` is not treated as a selected product.
+On the tested catalog release, `tyl` selects Tylenol Regular Strength 325 mg. Entering `tyl 500mg` selects a 500 mg Tylenol tablet. The July 3, 2024 Canadian monograph for Tylenol Extra Strength yields
 
-## Start the local search service
+```text
+Medication acetaminophen: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
+```
 
-Use the companion `scala-testing-lab` version that supports `serve-products` and the `display` field in explicit bindings, and the same PostgreSQL configuration used for resolution. In that repository, run once per editor session:
+Each field is ordinary editable DSL text. The dose and interval in this example represent one passage for the specified presentation and population. The source passage also sets single-dose and daily limits. [Tylenol monograph, page 14](https://pdf.hres.ca/dpd_pm/00076531.PDF#page=14).
+
+For the aspirin 500 mg oral tablet (RxCUI `198471`, DIN `02150336`), the November 18, 2026 monograph gives a distinct instruction for pain and fever in adults aged 18 and over. Page 57 of the Aspirin Extra Strength patient leaflet gives one or two tablets per dose, with a maximum of eight tablets daily. The draft uses the lower stated dose. The adjacent migraine instructions have a different initial dose. [Aspirin monograph, page 57](https://pdf.hres.ca/dpd_pm/00086743.PDF#page=57).
+
+```text
+Medication aspirin: dose 500 mg route PO frequency 4-6H PRN strength 500 mg
+```
+
+For the marketed ibuprofen 200 mg tablet (RxCUI `310965`, DIN `02439689`), the draft with the lower of the two labelled tablet counts is
+
+```text
+Medication ibuprofen: dose 200 mg route PO frequency 4-6H PRN strength 200 mg
+```
+
+The tablet count, interval, as-needed condition and daily ceiling are read together from the selected presentation’s document. [Ibuprofen monograph](https://pdf.hres.ca/dpd_pm/00082918.PDF).
+
+Prefixes of two or more characters are matched case-insensitively. A fresh installation looks up all prefixes in the imported RxNorm and Canadian Drug Product Database catalogs. A strength written in the document filters the candidates even when a workspace has a saved preference. If that strength has no verified match, the user can change the search. A clear match can trigger a first-use download of the English Health Canada monograph. Subsequent previews reuse the verified local PDF. The preview leaves your document unchanged until Tab. To display it, enable `editor.inlineSuggest.enabled`.
+
+Hover over **Product Details** below the medication to see the full RxNorm product name, RxCUI, DIN, release, current order fields and, once the PDF is recorded, its checksum. Click the control to keep those details open. Enable VS Code's `editor.codeLens` setting if the control is hidden. A verified regimen also shows its population, indication when stated, and PDF page in the same workspace. To open the PDF, place the cursor in the medication and run **Clinical DSL: Open Health Canada Product Monograph**.
+
+## Set up the catalog and optional product preferences
+
+Use the matching `scala-testing-lab` checkout with the RxNorm release, Canadian Drug Product Database (DPD) and monographs installed by bootstrap. Start the local terminology service in the Scala checkout:
 
 ```sh
 sbt "run serve-products 8765"
 ```
 
-If sbt is not on PATH, use the Java/sbt launcher installed by the Scala README:
+If sbt is installed via the project launcher, use:
 
 ```sh
 java -Dsbt.supershell=false -Dsbt.log.noformat=true -jar /path/to/sbt-launch.jar "run serve-products 8765"
 ```
 
-The process stays running until stopped. It listens only on `127.0.0.1` and searches local PostgreSQL. It does not download RxNorm data or start a new JVM for each prefix. The imported release must be ready before search can succeed. Startup creates the prefix index if missing; initial index creation can take longer than subsequent starts.
+Keep the service running. It connects to local PostgreSQL using the Scala process environment. Configure the Scala project path, tools, database and password in the extension for final resolution. From `clinical-dsl-demo`, run `npm ci`, `npm run langium:generate` and `npm run build` after updating the checkout, then reload the extension development host.
 
-Configure VS Code:
+The extension ships with this configuration. Set the release to the one imported locally:
 
 ```json
 {
   "clinicalDsl.rxnorm.searchEnabled": true,
   "clinicalDsl.rxnorm.searchUrl": "http://127.0.0.1:8765",
-  "clinicalDsl.rxnorm.release": "2026-10-05"
+  "clinicalDsl.rxnorm.release": "2026-10-05",
+  "clinicalDsl.rxnorm.defaultProducts": {}
 }
 ```
 
-Use a release that is actually imported in your database. The existing Scala path, tool paths, database settings, and PostgreSQL password are still required for the separate **Resolve Medications with RxNorm** command. The search server uses its own process environment for PostgreSQL credentials; VS Code SecretStorage is not automatically exported to the terminal.
+The empty preference map is the installation default. A workspace that needs a local shortcut can optionally map a name to an exact `rxcui` and `din`, both strings, and supply `substances` as alternate search terms. The service returns the verified RxNorm ingredients used to name the Medication.
 
-After updating the Langium checkout:
+A preference pins a specific Canadian presentation. An existing preferred product such as Tylenol Extra Strength can coexist with newly discovered products. On an empty colon the editor can use a workspace preference marked `default: true`. For a typed prefix the catalog resolves the matching ingredient or brand and checks which presentations are marketed in Canada. With no preference, a uniquely matched family uses the lowest verified marketed strength of a plain, single-ingredient oral tablet when available. Other formulations must resolve uniquely. Where several unrelated marketed ingredients match, type more letters. The bootstrap manifest seeds the cache for a few products. Other prescriptions use the same catalog discovery and monograph lookup. Product Details identifies the actual presentation and downloaded PDF.
 
-```sh
-npm ci
-npm run langium:generate
-npm run build
-```
+## Where the inline values come from
 
-Reload the extension development host to use the new bundle.
-
-## Select and preserve a product
-
-Type a product prefix where you want a medication declaration. Two characters start the search. Choose the intended product in the list and press **Tab**. **Ctrl+Space** opens the list manually. The search works with prefixes of other product names and imported synonyms too.
-
-These three inputs show where to type. The examples use a synthetic catalog that returns `aspirin synthetic product` with RxCUI `900001`.
-
-| What you type | What appears after you accept the product |
+| Field | Source |
 | --- | --- |
-| `aspi` on a new declaration line | `Medication aspirin: product "aspirin synthetic product" rxcui "900001"` |
-| `Medication aspi` | `Medication aspirin: product "aspirin synthetic product" rxcui "900001"` |
-| `Medication MorningMedication: aspi` | `Medication MorningMedication: product "aspirin synthetic product" rxcui "900001"` |
+| `strength` | An unambiguous supported strength for the exact Canadian presentation. |
+| `route` | A single Canadian catalog route the DSL can represent, such as oral → `PO`. |
+| `dose` and `frequency` | One supported regimen extracted from the verified English product monograph for that presentation. |
 
-A new medication gets a readable alias, made unique if needed. To change the product for an existing alias, type a prefix before its existing fields, for example `Medication MorningMedication: aspi product "Old label" rxcui "900002"`. With the cursor after `aspi`, choose the new product and press Tab. The editor replaces the previous name and RxCUI together and preserves Plan references.
+The editor fills missing fields and preserves values already entered. When only dose or frequency is present, a draft must agree with that value to fill its counterpart. If the PDF or an applicable regimen is unavailable, supported catalog values can still appear. Unsupported or ambiguous values remain for the clinician to enter. The clinician can review and edit all four fields before final resolution.
 
-The bare shortcut takes a single word. For a longer phrase with spaces or punctuation, type inside a quoted product value, for example `product "aspirin 81"`. Typing inside `rxcui "aspi"` also works.
+## Saving, copying and validating
 
-Review the administered `dose` and `frequency` in the declaration. Enter any missing fields, including `route`, before final resolution. Existing fields and comments are retained. An unaccepted search prefix is temporary editing text. Only a selected product supplies an exact RxCUI binding.
+An existing declaration such as `Medication Dimineata: ace` becomes `Medication acetaminophen:`. The editor updates linked Plan references in the same file. It declines a rename that would break a reference in another file. If `acetaminophen` is already in use, the new order uses an available name such as `acetaminophen_2`. The generated `// @rxnorm` comment stores the declaration name, RxCUI, release, DIN and exact product display. A separate `// @monograph` comment records the matching PDF checksum. Keep both when copying the declaration to preserve its identity across workspaces and preference changes.
 
-A complete plan using the same synthetic product looks like this:
+Langium checks edits to dose and frequency against the pinned source and marks the affected field. A missing, superseded or unsupported source is reported. Use **Clinical DSL: Open Health Canada Product Monograph** to review the source or a revised PDF for the saved DIN. Changing the RxNorm release requires reapplying and verifying the product against the intended release. Final resolution verifies the exact binding, any supplied product qualifiers and the dose and frequency against the pinned monograph.
 
-```text
-Patient DemoPatient: age 30, condition DemoCondition
-Medication MorningMedication: product "aspirin synthetic product" rxcui "900001" dose 10mg route PO frequency BID
-Plan DemoPlan: prescribe MorningMedication for DemoPatient
-show DemoPlan
-```
-
-The binding can appear anywhere among the colon fields and its keywords accept mixed case. Both values are quoted strings; the RxCUI is never converted to a floating-point number. Press **?** for a concrete example when a binding field is missing.
-
-Tab uses VS Code's normal acceptance of the selected suggestion. It is not globally rebound, and automatic completion does not mean that a clinician has confirmed a prescription. Without a visible suggestion list, Tab retains the user's editor behavior.
-
-## Health Canada monographs
-
-Start `serve-products` from the installed Scala checkout after bootstrap has populated the Health Canada Drug Product Database (DPD). Typing a prefix searches RxNorm locally. Accepting a product asks the same Scala service for Canadian candidates matching the selected RxCUI and release. The picker shows the brand, DIN, ingredients, forms and routes so you can confirm the presentation. Press Escape to keep the RxNorm selection and continue without opening a monograph.
-
-After DIN confirmation, Scala reads the dosage section of the cached English PDF. When it finds one supported instruction for that presentation, the editor automatically writes the suggested dose and frequency as ordinary DSL text. You can edit either value before saving or running resolution. The notification identifies the source page and lets you open it.
-
-For example, type `Medication Dimineata: tyle`, accept **acetaminophen 500 MG Oral Tablet [Tylenol]** with Tab, and select **TYLENOL EXTRA STRENGTH** (DIN `00559407`). With the July 3, 2024 monograph, the draft reads
-
-```text
-Medication Dimineata: product "acetaminophen 500 MG Oral Tablet [Tylenol]" rxcui "209459" dose 500 mg frequency 4-6H PRN
-```
-
-Here `4-6H PRN` means every four to six hours as needed. The 500 mg dose is the lower end of the range in the immediate-release instructions for adults and children aged 12 and over. The same passage gives single-dose and daily limits. An edit to `frequency 6H PRN` stays within that passage. Removing `PRN` changes the schedule to regular six-hour administration and produces a frequency error. Add the intended route before resolving a complete plan. [Canadian Tylenol monograph, page 14](https://pdf.hres.ca/dpd_pm/00076531.PDF#page=14).
-
-A PDF can cover multiple strengths and populations. When there is no unambiguous supported passage, the editor leaves the fields available for manual entry. A dose or frequency the clinician has already entered is preserved. If only one field exists, the editor fills its counterpart only when the existing value agrees with the same source instruction. It also skips insertion if the document changes during lookup.
-
-To reopen the PDF, put the cursor in the Medication declaration and run **Clinical DSL: Open Health Canada Product Monograph** from the Command Palette. For saved documents, the extension remembers the confirmed DIN for that declaration, RxNorm product and release in the current VS Code workspace. If multiple presentations are available, the command also lets you change the DIN. PDF reuse works offline from Health Canada while the local Scala service and databases are running. When a Canadian match or electronic monograph is unavailable, the editor reports this and keeps the DSL text.
-
-## Checking manual dose and frequency edits
-
-The editor writes a generated `// @monograph` comment above the Medication when a presentation is confirmed. It records the alias, RxCUI, RxNorm release, DIN and PDF checksum. Keep that comment with the declaration when copying a prescription. On another workstation, use the same database release and verified PDF. Use **Open Health Canada Product Monograph** to restore a missing source or review a newer PDF revision.
-
-Langium asks the local Scala service to compare each edit with the applicable passage. An error underlines the affected value and identifies the source. The two fields are checked independently. For the Tylenol example above:
-
-| Edit | Result for the selected passage |
-| --- | --- |
-| `dose 1 g frequency 6H PRN` | Both values fit the stated ranges. |
-| `dose 1500 mg frequency 6H PRN` | Dose error. |
-| `dose 500 mg frequency 6H` | Frequency error because the passage requires as-needed use. |
-| `dose 1500 mg frequency 8H PRN` | Both fields have errors. |
-
-The limits refer to the selected source passage. For as-needed orders the report carries the published 24-hour maximum. Actual intake, including other acetaminophen products, is outside this check. [Canadian Tylenol monograph, page 14](https://pdf.hres.ca/dpd_pm/00076531.PDF#page=14).
-
-When the source is missing, superseded or unsupported, the editor reports that it could not check the regimen. For a bound product, the explicit **Resolve Medications with RxNorm** command requires a verifiable source. Scala checks the supplied values against the verified local PDF again and records the outcome in its report. Clinical approval remains with the clinician.
-
-## Identity and validation
-
-| Situation | Result |
-| --- | --- |
-| Save, close, and reopen | The full product name and RxCUI remain visible in the DSL. |
-| Rename the local alias | The binding is unchanged; update Plan references as for any declaration rename. |
-| Change the configured release | Resolution checks the saved RxCUI and exact product label in the configured release. If a label changes, choose the product again to accept its current name. |
-| RxCUI absent from the imported release | Resolution reports that the selected product was not found. It does not fall back to the alias. |
-| RxCUI identifies an ingredient or another unsupported type | Resolution rejects it as an explicit product. |
-| Existing strength/form conflict with the selected product | Validation returns a conflict or clarification result, rather than selecting another product. |
-| Search is unavailable or times out | Grammar completion and local parsing remain available. No product is invented or inserted. |
-
-Explicit binding can identify a combination product. If manual strength/form qualifiers are also supplied, the existing conservative single-component qualifier policy still applies. Product identity is distinct from administered dose, route suitability, treatment appropriateness, and clinician confirmation.
-
-## Data flow and contract
-
-Typing updates Langium locally. Product completion separately sends only the prefix, release, and result limit to the local service. A 200 ms debounce, bounded expiring cache, request timeout, cancellation, and document-version checks prevent older search results from replacing newer text. These are implementation settings, not a measured latency guarantee.
-
-The search response is a candidate list. Acceptance writes a binding into the user's source; it does not run the final resolver. Existing save/manual resolution uses the current document and verifies that the returned product matches the ID, saved display name and configured release. Older files containing `rxnormRelease` retain their original release check until the user selects a product again.
-
-```json
-{
-  "productBinding": {
-    "rxcui": "900001",
-    "display": "aspirin synthetic product",
-    "release": "2026-10-05"
-  }
-}
-```
-
-The example shows the exported mention. The source preview shows the RxCUI and display name as written. Export supplies the configured release and the report records the release used for verification. Requests with a confirmed monograph carry `monographSource` on the mention and use schema `3` with policy `explicit-monograph-v1`. Requests with an RxNorm binding alone use schema `2` and policy `explicit-product-v1`. Documents without bindings keep `schemaVersion: "1"` and `policyVersion: "exact-v1"`. The Scala report remains schema `2` and echoes the binding with the mention. Both repository changes are required for bound documents.
-
-The `product` field holds the full display text. `Medication.name` supplies the identifier referenced by `Plan.prescribe`. Patient syntax and the existing named Plan relationships are unchanged.
+The companion bridge exports `productBinding` with `rxcui`, `display` and `release`. A pinned monograph adds `monographSource` with `din` and `sha256` to the mention and uses request schema `3` (`explicit-monograph-v1`). A product-only binding uses schema `2` (`explicit-product-v1`). Unbound documents keep schema `1` (`exact-v1`). Older declarations with inline `product` and `rxcui` remain readable.

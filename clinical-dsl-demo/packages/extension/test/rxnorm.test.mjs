@@ -51,7 +51,8 @@ async function harness(options = {}) {
         ...(binding.display !== undefined ? [`product ${JSON.stringify(binding.display)}`] : []),
         ...(binding.release !== undefined ? [`rxnormRelease ${JSON.stringify(binding.release)}`] : [])
     ] : [];
-    const declaration = `medication ${medicationName}: ${[...fields, '1 mg route PO frequency PRN'].join(' ')}`;
+    const qualifiers = options.product ? ['strength 500 mg', 'doseForm "Oral Tablet"'] : [];
+    const declaration = `medication ${medicationName}: ${[...fields, '1 mg route PO frequency PRN', ...qualifiers].join(' ')}`;
     const marker = options.source ? `// @monograph ${medicationName} ${binding.rxcui} ${binding.release ?? '2026-10-05'} ${options.source.din} ${options.source.sha256}\n` : '';
     const text = marker + declaration + '\nPatient PatientOne: age 30, condition Demo' +
         `\nPlan DemoPlan: prescribe ${medicationName} for PatientOne\nshow DemoPlan` +
@@ -89,7 +90,7 @@ async function harness(options = {}) {
                         binding && { ...binding, release: binding.release ?? configValues.release };
                     const exportedSource = Object.hasOwn(options, 'exportSource') ? options.exportSource : options.source;
                     const mention = { id: `DemoPlan:${medicationName}`, orderId: 'DemoPlan', originalText: medicationName, role: 'medication',
-                        ...(options.product ? { productStrength: '500 mg', doseForm: 'Oral Tablet' } : {}),
+                        ...(options.product ? { productStrength: options.exportStrength ?? '500 mg', doseForm: 'Oral Tablet' } : {}),
                         ...(exportedBinding ? { productBinding: exportedBinding } : {}),
                         ...(exportedSource ? { monographSource: exportedSource } : {}),
                         dose: { amount: 1, unit: 'mg' }, route: 'PO', frequency: options.exportFrequency ?? 'PRN',
@@ -142,6 +143,7 @@ async function harness(options = {}) {
             dispose() { this.listeners.clear(); }
         },
         Range: class { constructor(...args) { this.values = args; } contains() { return true; } },
+        ThemeColor: class { constructor(id) { this.id = id; } },
         MarkdownString: class {
             text = ''; blocks = [];
             appendText(value) { this.text += value; }
@@ -160,7 +162,9 @@ async function harness(options = {}) {
         languages: { createDiagnosticCollection: () => collection,
             registerHoverProvider: (_selector, provider) => { providers.hover = provider; return { dispose() {} }; },
             registerCodeLensProvider: (_selector, provider) => { providers.codeLens = provider; return { dispose() {} }; } },
-        window: { activeTextEditor: { document }, createOutputChannel: () => output,
+        window: { activeTextEditor: { document, selections: [] }, onDidChangeTextEditorSelection: listen('cursor'),
+            onDidChangeActiveTextEditor: listen('editor'), createOutputChannel: () => output,
+            createTextEditorDecorationType: () => ({ dispose() {} }),
             withProgress: async (_options, callback) => callback(),
             showInformationMessage: async message => { notices.push({ type: 'info', message }); },
             showWarningMessage: async message => { notices.push({ type: 'warning', message }); },
@@ -169,7 +173,8 @@ async function harness(options = {}) {
         workspace: { isTrusted: true, getConfiguration: () => config,
             onDidSaveTextDocument: listen('save'), onDidChangeTextDocument: listen('change'),
             onDidCloseTextDocument: listen('close'), onDidChangeConfiguration: listen('configuration') },
-        commands: { registerCommand: (name, callback) => { commands.set(name, callback); return { dispose() {} }; } }
+        commands: { registerCommand: (name, callback) => { commands.set(name, callback); return { dispose() {} }; },
+            executeCommand: async (name, ...args) => commands.get(name)?.(...args) }
     };
     const savedSecrets = [];
     const context = { extensionPath: path.join(langiumRoot, 'packages/extension'),
@@ -531,6 +536,13 @@ test('an older exporter cannot silently downgrade a visible product selection', 
         assert.match(h.notices.at(-1).message, /exporter/i);
         assert.equal(preview(h).medication.rxnorm.status, 'unavailable');
     }
+});
+
+test('the final command rejects an exporter which changes the visible strength', async t => {
+    const h = await harness({ product: true, exportStrength: '250 mg' }); t.after(() => h.cleanup());
+    await h.resolve();
+    assert.equal(h.processes.length, 1);
+    assert.match(h.notices.at(-1).message, /exporter.*strength/i);
 });
 
 
