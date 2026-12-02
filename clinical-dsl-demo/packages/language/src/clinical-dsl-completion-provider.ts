@@ -10,7 +10,7 @@ import {
 import { DEMO_AMOUNT_OPTIONS } from './clinical-dsl-presets.js';
 import { isMedication, isPlan } from './generated/ast.js';
 import { CancellationTokenSource, CompletionItemKind, LSPErrorCodes, ResponseError, type CancellationToken, type CompletionItem, type CompletionParams, type CompletionList, type Connection, type InitializeParams } from 'vscode-languageserver';
-import { RxNormProductSearch, searchOptions } from './rxnorm-product-search.js';
+import { CatalogServiceError, RxNormProductSearch, searchOptions } from './rxnorm-product-search.js';
 import { productCompletion, type ProductCompletionTarget } from './rxnorm-product-completion.js';
 import { findProductTarget } from './rxnorm-completion-target.js';
 
@@ -166,7 +166,7 @@ export class ClinicalDslCompletionProvider extends DefaultCompletionProvider {
             const options = searchOptions(configured);
             if (!options || !current()) return result;
             const product = await this.productSearch.search(prefix, options, cancellation.token, target.kind === 'empty' ? target.medication.name : undefined,
-                !!native && native.commit !== false, native?.expectedRxcui);
+                !!native && native.commit !== false, native?.expectedRxcui, !!native);
             if (!current()) return undefined;
             if (!product || (!native && product.lookupMode === 'catalog' && !product.regimenVerified)) return result;
             const finish = (live: ProductCursor) => {
@@ -192,6 +192,12 @@ export class ClinicalDslCompletionProvider extends DefaultCompletionProvider {
                 const live = latest && latest.textDocument.version === version && this.productCursor(latest, params);
                 return live ? finish(live) : undefined;
             });
+        } catch (error) {
+            if (error instanceof CatalogServiceError) {
+                if (!current()) return undefined;
+                throw new ResponseError(LSPErrorCodes.RequestFailed, error.message, { reason: 'catalogServiceFailure' });
+            }
+            throw error;
         } finally {
             if (this.requests.get(uri) === request) this.requests.delete(uri);
             if (this.pending.get(uri) === cancellation) {

@@ -47,10 +47,10 @@ async function catalog(t, handler) {
     const server = createServer(async (request, response) => {
         const url = new URL(request.url, 'http://127.0.0.1');
         requests.push(url);
-        const payload = handler ? await handler(url) : url.pathname === '/default-product'
+        const payload = handler ? await handler(url, response) : url.pathname === '/default-product'
             ? { release, query: url.searchParams.get('q'), status: 'not-found' }
             : candidateResponse();
-        response.writeHead(200, { 'content-type': 'application/json' });
+        response.writeHead(response.statusCode, { 'content-type': 'application/json' });
         response.end(JSON.stringify(payload));
     });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -245,6 +245,28 @@ for (const scenario of [
         assert.deepEqual(editor.picks, []);
     });
 }
+
+test('native preview and Tab propagate an unavailable catalog without turning it into a cached miss', { timeout: 10000 }, async t => {
+    let oldService = true;
+    const backend = await catalog(t, (url, response) => {
+        if (oldService) {
+            response.statusCode = 404;
+            return { code: 'NOT_FOUND', message: 'Unknown endpoint.' };
+        }
+        return { release, query: url.searchParams.get('q'), status: 'not-found' };
+    });
+    const server = await languageServer(t, backend.url, undefined, {}, true);
+    const uri = 'file:///rxnorm-flow/restart.clinical';
+    const draft = 'example';
+    await server.update(uri, draft);
+    for (const commit of [false, true]) {
+        await assert.rejects(server.defaultAt(uri, draft, 1, draft.length, { commit }), error =>
+            error.data?.reason === 'catalogServiceFailure' && error.message.includes('matching Scala checkout'));
+    }
+    oldService = false;
+    assert.equal(await server.defaultAt(uri, draft, 1, draft.length, { commit: true }), null);
+    assert.equal(backend.requests.length, 3);
+});
 
 test('an unmatched prefix and ambiguous configured keys offer no arbitrary product', { timeout: 10000 }, async t => {
     const backend = await catalog(t);

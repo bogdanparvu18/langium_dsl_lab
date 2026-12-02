@@ -9,8 +9,11 @@
             "name": "Run Extension",
             "type": "extensionHost",
             "request": "launch",
+            "preLaunchTask": "Build clinical-dsl",
             "args": [
-                "--extensionDevelopmentPath=${workspaceFolder}/packages/extension"
+                "--extensionDevelopmentPath=${workspaceFolder}/packages/extension",
+                "${workspaceFolder}",
+                "${workspaceFolder}/examples/colon-help.clinical"
             ],
             "sourceMaps": true,
             "outFiles": [

@@ -134,6 +134,24 @@ function verifiedProduct(
 
 type LookupResult = { product: RxNormProduct } | 'not-found' | 'ambiguous' | 'unsupported';
 
+export class CatalogServiceError extends Error {}
+
+function httpFailure(url: URL, status: number, code: unknown): CatalogServiceError {
+    const service = `Scala product service at ${url.origin}`;
+    if (code === 'RXNORM_RELEASE_UNAVAILABLE') {
+        return new CatalogServiceError(`The ${service} has no ready RxNorm release ${url.searchParams.get('release')}. Check the configured release and catalog import.`);
+    }
+    if (code === 'DPD_UNAVAILABLE' || code === 'PRODUCT_INDEX_UNAVAILABLE') {
+        return new CatalogServiceError(`The ${service} is missing a required catalog. Rerun bootstrap to check the RxNorm and Canadian DPD imports.`);
+    }
+    if (code === 'MONOGRAPH_BUSY') return new CatalogServiceError(`The ${service} is busy loading monographs. Retry shortly.`);
+    if (status === 404 || status === 405 || (code === 'INVALID_DEFAULT_QUERY' && url.searchParams.has('strength'))) {
+        return new CatalogServiceError(`The ${service} does not support this editor request. Restart the product service from the matching Scala checkout.`);
+    }
+    if (status === 503) return new CatalogServiceError(`The ${service} returned HTTP 503. Check PostgreSQL and the Scala service log.`);
+    return new CatalogServiceError(`The ${service} returned HTTP ${status}. Check the Scala service log.`);
+}
+
 /** The service decides the presentation. Only confirmed identities and explicit catalog outcomes are cached. */
 export class RxNormProductSearch {
     private readonly cache = new Map<string, { expires: number; result: LookupResult }>();
@@ -147,11 +165,20 @@ export class RxNormProductSearch {
 
     private async request(url: URL, signal: AbortSignal, method: 'GET' | 'POST'): Promise<Record<string, unknown> | undefined> {
         const response = await this.fetcher(url, { method, signal, redirect: 'error', headers: { Accept: 'application/json', 'X-Aurora-Client': 'vscode' } });
-        if (!response.ok || signal.aborted) return;
+        signal.throwIfAborted();
         const raw = await response.text();
-        if (raw.length > 1_000_000 || signal.aborted) return;
-        const payload: unknown = JSON.parse(raw);
-        return isRecord(payload) ? payload : undefined;
+        signal.throwIfAborted();
+        let payload: unknown;
+        if (raw.length <= 1_000_000) {
+            try { payload = JSON.parse(raw); } catch { /* Some HTTP errors return text. */ }
+        }
+        if (!response.ok) {
+            const code = isRecord(payload) ? payload.code : undefined;
+            if (response.status === 404 && code === 'RXNORM_PRODUCT_UNKNOWN') return;
+            throw httpFailure(url, response.status, code);
+        }
+        if (!isRecord(payload)) throw new CatalogServiceError(`Invalid response from the Scala product service at ${url.origin}. Check the configured service URL.`);
+        return payload;
     }
 
     private async lookup(target: ProductLookupTarget, options: RxNormSearchOptions, signal: AbortSignal, confirmRxcui?: string): Promise<LookupResult | undefined> {
@@ -161,7 +188,9 @@ export class RxNormProductSearch {
         if (target.kind === 'catalog' && target.strength) url.searchParams.set('strength', target.strength);
         if (confirmRxcui) url.searchParams.set('rxcui', confirmRxcui);
         const payload = await this.request(url, signal, confirmRxcui ? 'POST' : 'GET');
-        if (!payload || payload.release !== options.release) return;
+        if (!payload) return;
+        if (typeof payload.release !== 'string') throw new CatalogServiceError(`Invalid catalog response from the Scala product service at ${url.origin}. Check the configured service URL.`);
+        if (payload.release !== options.release) return;
         let product: RxNormProduct | undefined;
         if (target.kind === 'configured') {
             if (payload.rxcui !== target.rxcui || !Array.isArray(payload.items)) return;
@@ -179,8 +208,10 @@ export class RxNormProductSearch {
                 return payload.item == null ? status : undefined;
             }
             const row = payload.item;
-            if (status !== 'selected' || typeof payload.regimenVerified !== 'boolean' || !isRecord(row) ||
-                !validId(row) || (confirmRxcui && row.rxcui !== confirmRxcui) ||
+            if (status !== 'selected' || typeof payload.regimenVerified !== 'boolean') {
+                throw new CatalogServiceError(`The Scala product service at ${url.origin} returned an incompatible catalog response. Restart it from the matching Scala checkout.`);
+            }
+            if (!isRecord(row) || !validId(row) || (confirmRxcui && row.rxcui !== confirmRxcui) ||
                 (target.strength && !matchesRequestedStrength(target.strength, row.strength))) return;
             product = verifiedProduct(row, row, row.display, options.release);
             if (product) {
@@ -195,7 +226,7 @@ export class RxNormProductSearch {
     }
 
     async search(query: string, options: RxNormSearchOptions, token?: CancellationToken, emptyHeader?: string,
-        commit = false, expectedRxcui?: string): Promise<RxNormProduct | undefined> {
+        commit = false, expectedRxcui?: string, reportServiceErrors = false): Promise<RxNormProduct | undefined> {
         const target = productLookupTarget(query, options.defaultProducts, emptyHeader);
         if (!searchOptions(options) || !target || token?.isCancellationRequested) return;
         const key = JSON.stringify([options.url, options.release, target.kind === 'configured'
@@ -233,7 +264,11 @@ export class RxNormProductSearch {
                 if (signal.aborted || !result || typeof result !== 'object') return;
             }
             return { ...result.product, lookupQuery: target.query };
-        } catch { return; }
-        finally { if (timeout) clearTimeout(timeout); subscription?.dispose(); }
+        } catch (error) {
+            if (!reportServiceErrors || token?.isCancellationRequested) return;
+            if (error instanceof CatalogServiceError) throw error;
+            if (signal.aborted) throw new CatalogServiceError(`The Scala product service at ${options.url} timed out. Check the service log and retry.`);
+            throw new CatalogServiceError(`Cannot reach the Scala product service at ${options.url}. Start PostgreSQL and the product service, then retry.`);
+        } finally { if (timeout) clearTimeout(timeout); subscription?.dispose(); }
     }
 }

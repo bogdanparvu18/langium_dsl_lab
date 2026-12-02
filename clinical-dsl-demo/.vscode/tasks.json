@@ -4,9 +4,17 @@
     "version": "2.0.0",
     "tasks": [
         {
+            "label": "Generate clinical-dsl grammar",
+            "type": "npm",
+            "script": "langium:generate",
+            "problemMatcher": []
+        },
+        {
             "label": "Build clinical-dsl",
-            "command": "npm run langium:generate && npm run build",
-            "type": "shell",
+            "type": "npm",
+            "script": "build",
+            "dependsOn": "Generate clinical-dsl grammar",
+            "problemMatcher": "$tsc",
             "group": {
                 "kind": "build",
                 "isDefault": true
