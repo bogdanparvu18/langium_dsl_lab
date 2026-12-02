@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { createHash } from 'node:crypto';
 import { searchOptions, type MonographSource } from 'clinical-dsl-language';
-import { bindingAt, confirmedSourceEdits, regimenEdits, validDraftDose, validDraftFrequency } from './regimen-edits.js';
+import { bindingAt, confirmedSourceEdits, regimenEdits, sourceRoute, sourceStrength, validDraftDose, validDraftFrequency } from './regimen-edits.js';
 
 interface Acceptance {
     uri: string;
@@ -9,6 +9,7 @@ interface Acceptance {
     rxcui: string;
     display: string;
     release: string;
+    din?: string;
 }
 
 interface CanadianProduct {
@@ -17,6 +18,7 @@ interface CanadianProduct {
     ingredients: string[];
     forms: string[];
     routes: string[];
+    strength?: string;
 }
 
 interface RegimenSuggestion {
@@ -37,33 +39,37 @@ function regimenSuggestion(value: unknown): value is RegimenSuggestion {
 }
 
 async function fillRegimen(editor: vscode.TextEditor, binding: NonNullable<ReturnType<typeof bindingAt>> & { release: string },
-    version: number, suggestions: unknown, routes: readonly string[], reference: MonographSource
+    version: number, suggestions: unknown, product: CanadianProduct, reference?: MonographSource
 ): Promise<{ applied?: RegimenSuggestion, note?: string }> {
     const document = editor.document;
     const changed = document.version !== version;
     const text = document.getText();
-    const edits = confirmedSourceEdits(text, binding, reference, changed ? binding.selection : undefined);
+    const edits = reference ? confirmedSourceEdits(text, binding, reference, changed ? binding.selection : undefined) : [];
     if (!edits) return { note: 'The selected Medication changed during lookup.' };
 
     let applied: RegimenSuggestion | undefined;
     let note: string | undefined;
     if (changed) {
-        note = 'The document changed during lookup. Your entries were preserved and the confirmed source was recorded.';
-    } else if (Array.isArray(suggestions) && suggestions.length === 1 && regimenSuggestion(suggestions[0])) {
-        const draft = suggestions[0];
-        const fields = regimenEdits(text, binding, draft.dose, draft.frequency, routes);
+        note = 'The document changed during lookup. Your entries were preserved.';
+    } else {
+        const draft = Array.isArray(suggestions) && suggestions.length === 1 && regimenSuggestion(suggestions[0])
+            ? suggestions[0] : undefined;
+        const defaults = binding.din ? product : undefined;
+        const fields = regimenEdits(text, binding, draft?.dose, draft?.frequency, product.routes, defaults);
         if (fields?.length) {
             edits.push(...fields);
-            applied = draft;
-        } else {
-            note = fields ? 'The existing dose and frequency were kept. Review them for the selected product.' :
-                'The monograph pair could not be added alongside the existing Medication fields.';
+            if (fields[0].addedRegimen) applied = draft;
         }
-    } else if (suggestions !== undefined) {
-        note = 'No unambiguous dose and frequency could be extracted for this presentation. Review the PDF for dosing.';
+        if (!fields) note = 'The monograph pair could not be added alongside the existing Medication fields.';
+        else if (!draft && (suggestions !== undefined || defaults)) note = 'No unambiguous dose and frequency could be extracted for this presentation.';
+        else if (!fields.length && draft) note = 'The existing dose and frequency were kept. Review them for the selected product.';
+        if (defaults) {
+            const missing = [!sourceRoute(product.routes) && 'route', !sourceStrength(product.strength) && 'strength'].filter(Boolean);
+            if (missing.length) note = [note, 'No supported catalog default for ' + missing.join(' or ') + '.'].filter(Boolean).join(' ');
+        }
     }
     // Persist the reference even on a manually completed order. The reference and
-    // both draft fields are one editor transaction, including on first selection.
+    // editable fields are one editor transaction, including on first use.
     if (edits.length && !await editor.edit(builder => {
         for (const edit of edits) {
             builder.replace(new vscode.Range(document.positionAt(edit.start), document.positionAt(edit.end)), edit.text);
@@ -76,6 +82,7 @@ function candidate(value: unknown): value is CanadianProduct {
     if (!value || typeof value !== 'object') return false;
     const item = value as Partial<CanadianProduct>;
     return typeof item.din === 'string' && /^\d{8}$/.test(item.din) &&
+        (item.strength === undefined || typeof item.strength === 'string') &&
         typeof item.brandName === 'string' && item.brandName.trim().length > 0 &&
         [item.ingredients, item.forms, item.routes].every(list =>
             Array.isArray(list) && list.every(text => typeof text === 'string'));
@@ -132,6 +139,8 @@ export function registerMonographs(context: vscode.ExtensionContext): void {
             if (!expected) await vscode.window.showInformationMessage('Place the cursor in a Medication declaration with a selected RxNorm product from the configured release.');
             return;
         }
+        if ((expected?.din && bound.din && expected.din !== bound.din) ||
+            (bound.din && bound.selection.status === 'invalid')) return;
         const { alias, rxcui } = bound;
         if (expected && (rxcui !== expected.rxcui || bound.display !== expected.display)) return;
         const initialVersion = document.version;
@@ -143,7 +152,7 @@ export function registerMonographs(context: vscode.ExtensionContext): void {
             if (document.version === version) return true;
             // The download can outlive edits to dose, frequency or a separate declaration.
             const updated = bindingAt(document.getText(), alias, options.release);
-            if (updated?.rxcui !== rxcui || updated.display !== bound.display) return false;
+            if (updated?.rxcui !== rxcui || updated.display !== bound.display || updated.din !== bound.din) return false;
             version = document.version;
             return true;
         };
@@ -178,7 +187,12 @@ export function registerMonographs(context: vscode.ExtensionContext): void {
             const pinned = bound.selection.status === 'selected' && bound.selection.source.release === options.release
                 ? bound.selection.source : undefined;
             const remembered = items.find(item => item.din === (pinned?.din ?? saved));
-            let choice = (expected || items.length === 1) ? remembered : undefined;
+            const defaultDin = bound.din ?? expected?.din;
+            let choice = defaultDin ? items.find(item => item.din === defaultDin) :
+                (expected || items.length === 1) ? remembered : undefined;
+            if (defaultDin && (!choice || items.filter(item => item.din === defaultDin).length !== 1)) {
+                throw new Error(`The default DIN ${defaultDin} does not uniquely match this RxNorm product and release. Check the default product setting.`);
+            }
             if (!choice) {
                 const choices = items.map(item => ({
                     label: item.brandName,
@@ -195,9 +209,21 @@ export function registerMonographs(context: vscode.ExtensionContext): void {
             params.set('din', choice.din);
             const resolve = new URL('/monograph', options.url);
             resolve.search = params.toString();
-            const info = await json(resolve, 'POST', AbortSignal.any([abort.signal, AbortSignal.timeout(120_000)]));
+            let info: Record<string, unknown>;
+            try {
+                info = await json(resolve, 'POST', AbortSignal.any([abort.signal, AbortSignal.timeout(120_000)]));
+            } catch (error) {
+                if (bound.din && current()) {
+                    await fillRegimen(editor, { ...bound, release: options.release }, initialVersion, undefined, choice);
+                }
+                throw error;
+            }
             if (!current()) return;
             if (info.status === 'unavailable') {
+                if (bound.din) {
+                    await fillRegimen(editor, { ...bound, release: options.release }, initialVersion, undefined, choice);
+                    if (!current()) return;
+                }
                 const retained = pinned ? ` The existing source for DIN ${pinned.din} was retained.` : '';
                 await vscode.window.showInformationMessage(`Health Canada has no electronic monograph for ${choice.brandName} (DIN ${choice.din}).` + retained);
                 return;
@@ -214,11 +240,17 @@ export function registerMonographs(context: vscode.ExtensionContext): void {
                 if (answer !== update || !current()) return;
             }
             const { applied, note } = await fillRegimen(editor, { ...bound, release: options.release }, initialVersion,
-                info.regimenSuggestions, choice.routes, reference);
-            if (!document.isUntitled && saved !== choice.din && current()) {
+                info.regimenSuggestions, choice, reference);
+            if (!bound.din && !document.isUntitled && saved !== choice.din && current()) {
                 await context.workspaceState.update(selectionKey, choice.din);
             }
             if (!current()) return;
+            if (bound.din && expected) {
+                // Product Details is the persistent view. Successful default insertion
+                // never opens another selector or the browser.
+                if (note) await vscode.window.showInformationMessage(note);
+                return;
+            }
             const revision = typeof info.revision === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(info.revision)
                 ? `, revised ${info.revision}` : '';
             const product = `${choice.brandName} (DIN ${choice.din}${revision})`;

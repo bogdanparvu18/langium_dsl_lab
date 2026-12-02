@@ -134,7 +134,7 @@ test('binding help explains the missing counterpart and shows a concrete syntax 
     const message = (await help(prefix + unfinished)).message;
     assert.match(message, /Missing or incomplete: product .*rxcui/);
     assert.match(message, /Tab/);
-    assert.match(message, /Medication DemoMed: aspi/);
+    assert.match(message, /Medication DemoMed: tyle/);
     assert.doesNotMatch(message, /rxnormRelease/);
   }
   const withId = (await help(prefix + 'rxcui "900001"')).message;
@@ -156,18 +156,17 @@ test('binding help explains the missing counterpart and shows a concrete syntax 
   }
 });
 
-test('help shows how a bare prefix becomes a concrete product selection', async () => {
-  for (const source of ['aspi', 'Patient DemoPatient: age 30, condition DemoCondition\naspi']) {
+test('help explains the configured default and where to inspect its identity', async () => {
+  for (const source of ['tyle', 'Patient DemoPatient: age 30, condition DemoCondition\ntyle']) {
     const { message, commands } = await help(source, 'Show suggestions');
-    assert.match(message, /on its own line, for example aspi/);
+    assert.match(message, /on its own line, for example tyle/);
     assert.match(message, /press Tab/);
-    assert.match(message, /Medication Demo: product "Demo tablet" rxcui "900001"/);
+    assert.match(message, /Product Details/);
     assert.deepEqual(commands, ['editor.action.triggerSuggest']);
   }
-  const source = 'Medication MorningMedication: aspi dose 10mg route PO frequency BID';
-  const { message } = await help(source, undefined, false, source.indexOf('aspi') + 4);
-  assert.match(message, /Medication MorningMedication: aspi/);
-  assert.match(message, /product "Demo tablet" rxcui "900001"/);
-  assert.match(message, /Missing or incomplete: product .*rxcui/);
+  const source = 'Medication MorningMedication: tyle dose 10mg route PO frequency BID';
+  const { message } = await help(source, undefined, false, source.indexOf('tyle') + 4);
+  assert.match(message, /Medication MorningMedication: tyle/);
+  assert.match(message, /configured default/);
   assert.doesNotMatch(message, /Missing or incomplete: dose/);
 });

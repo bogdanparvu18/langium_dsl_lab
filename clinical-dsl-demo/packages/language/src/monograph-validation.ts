@@ -31,7 +31,7 @@ export function monographIssueRange(med: Medication, field: Field): Range | unde
         const unit = GrammarUtils.findNodeForProperty(med.$cstNode, 'unit');
         if (unit) return { start: first.range.start, end: unit.range.end };
     }
-    return first?.range;
+    return first?.range ?? (field === 'source' ? GrammarUtils.findNodeForProperty(med.$cstNode, 'name')?.range : undefined);
 }
 
 function delay(ms: number, signal: AbortSignal): Promise<void> {
@@ -82,7 +82,7 @@ export class MonographValidation {
     async check(med: Medication, accept: ValidationAcceptor, cancellation: CancellationToken): Promise<void> {
         const selection = readMonographSource(med);
         const sourceIssue = (severity: 'error' | 'warning', message: string) => accept(severity, message, {
-            node: med, property: med.rxcui ? 'rxcui' : 'name', code: 'monograph-source'
+            node: med, range: monographIssueRange(med, 'source'), code: 'monograph-source'
         });
         if (selection.status === 'invalid') { sourceIssue('error', selection.message); return; }
         if (!med.rxcui) return;

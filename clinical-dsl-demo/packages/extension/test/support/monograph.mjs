@@ -13,7 +13,7 @@ const bundle = (await build({ entryPoints: [fileURLToPath(new URL('../../src/ext
 export const release = '2026-10-05';
 export const bound = { alias: 'Morning', rxcui: '900001', display: 'Example 20 MG Oral Tablet', release };
 export const items = ['00012345', '00012346'].map((din, i) => ({ din, drugCode: i + 1, brandName: 'Example ' + i,
-    ingredients: ['Example 20 MG'], forms: ['TABLET'], routes: ['ORAL'] }));
+    strength: '20 mg', ingredients: ['Example 20 MG'], forms: ['TABLET'], routes: ['ORAL'] }));
 const noopEvent = () => ({ dispose() {} });
 
 export async function harness(t, options = {}) {
@@ -98,6 +98,6 @@ export async function harness(t, options = {}) {
     module.exports.registerMonographs(context);
     t.after(() => { context.subscriptions.forEach(d => d.dispose()); server.closeAllConnections(); return new Promise(r => server.close(r)); });
     return { uri, commands, document, requests, notices, warnings, opened, picks, memory, edit, origin, editBatches, details,
-        accept: () => commands.get('clinical-dsl.monograph.afterAcceptance')({ ...bound, uri }),
+        accept: (selection = {}) => commands.get('clinical-dsl.monograph.afterAcceptance')({ ...bound, uri, ...selection }),
         reopen: () => commands.get('clinical-dsl.monograph.open')() };
 }

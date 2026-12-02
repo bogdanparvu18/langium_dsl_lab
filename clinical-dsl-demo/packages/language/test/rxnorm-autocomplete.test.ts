@@ -4,14 +4,16 @@ import { parseHelper } from 'langium/test';
 import { CancellationTokenSource, type CompletionItem, type TextEdit } from 'vscode-languageserver';
 import { createClinicalDslServices } from '../src/clinical-dsl-module.js';
 import { ClinicalDslCompletionProvider } from '../src/clinical-dsl-completion-provider.js';
-import { RxNormProductSearch, searchOptions } from '../src/rxnorm-product-search.js';
+import { RxNormProductSearch, searchOptions, matchDefaultProduct, type RxNormSearchOptions } from '../src/rxnorm-product-search.js';
 import type { Model } from '../src/generated/ast.js';
 
-const options = { enabled: true, url: 'http://127.0.0.1:8765', release: '2026-10-05' };
+const defaultProducts = { Aspirin: { rxcui: '900001', din: '00012346' }, Metformin: { rxcui: '900003', din: '00012347' } };
+const options = { defaultProducts, enabled: true, url: 'http://127.0.0.1:8765', release: '2026-10-05' };
 // Synthetic identifiers and labels exercise binding, not actual RxNorm data.
 const product = { rxcui: '900001', display: 'Aspirin fixture product', tty: 'SCD', release: options.release };
-function response(query = 'aspi', extra = {}) {
-    return new Response(JSON.stringify({ schemaVersion: '1', release: options.release, query, items: [product], hasMore: false, ...extra }));
+function response(extra = {}) {
+    return new Response(JSON.stringify({ release: options.release, rxcui: product.rxcui, rxnormDisplay: product.display,
+        items: [{ din: '00012346' }, { din: '00012345' }], ...extra }));
 }
 afterEach(() => vi.unstubAllGlobals());
 
@@ -26,29 +28,38 @@ describe('local RxNorm product search', () => {
         expect(searchOptions({ ...options, enabled: false })).toBeUndefined();
     });
 
-    test('sends only normalized prefix/release/limit and caches by release', async () => {
-        const fetcher = vi.fn(async (url: URL) => response(url.searchParams.get('q')!, { release: url.searchParams.get('release'),
-            items: [{ ...product, release: url.searchParams.get('release') }] }));
+    test('only an unambiguous configured shortcut can identify an exact product', () => {
+        expect(matchDefaultProduct('TYLe')?.rxcui).toBe('209459');
+        expect(matchDefaultProduct('x', defaultProducts)).toBeUndefined();
+        expect(matchDefaultProduct('', defaultProducts)).toBeUndefined();
+        const samePrefix = { ...defaultProducts, 'Aspirin B': { rxcui: '900004', din: '00012344' } };
+        expect(matchDefaultProduct('aspi', samePrefix)).toBeUndefined();
+        expect(matchDefaultProduct('ASPIRIN', samePrefix)?.rxcui).toBe('900001');
+        expect(matchDefaultProduct('', { Aspirin: defaultProducts.Aspirin })?.din).toBe('00012346');
+        expect(matchDefaultProduct('aspi', { Aspirin: { din: '4' } })).toBeUndefined();
+    });
+
+    test('sends exact release and ID, verifies the configured DIN and caches by release', async () => {
+        const fetcher = vi.fn(async (url: URL, _init?: RequestInit) => response({ release: url.searchParams.get('release') }));
         const search = new RxNormProductSearch(fetcher as unknown as typeof fetch, 0);
-        expect((await search.search('ASPI', options)).items).toHaveLength(1);
-        expect((await search.search('aspi', options)).items).toHaveLength(1);
+        expect((await search.search('ASPI', options))?.din).toBe('00012346');
+        expect((await search.search('aspi', options))?.display).toBe(product.display);
         expect(fetcher).toHaveBeenCalledTimes(1);
         const request = fetcher.mock.calls[0][0];
-        expect([...request.searchParams.keys()].sort()).toEqual(['limit', 'q', 'release']);
-        expect(request.searchParams.get('q')).toBe('aspi');
+        expect(request.pathname).toBe('/canadian-products');
+        expect(fetcher.mock.calls[0][1]?.headers).toHaveProperty('X-Aurora-Client', 'vscode');
+        expect([...request.searchParams.keys()].sort()).toEqual(['release', 'rxcui']);
         await search.search('aspi', { ...options, release: '2026-11-02' });
         expect(fetcher).toHaveBeenCalledTimes(2);
     });
 
-    test('rejects mismatched release, unexpected type, duplicate IDs and invalid payload', async () => {
-        const bad = [
-            { release: '2026-11-02' }, { query: 'other' }, { items: [{ ...product, tty: 'IN' }] },
-            { items: [product, product] }, { items: [{ ...product, rxcui: '0' }] },
-            { items: [{ ...product, release: '2026-11-02' }] }, { hasMore: 'false' }
-        ];
-        for (const payload of bad) {
-            const search = new RxNormProductSearch(async () => response('aspi', payload), 0);
-            expect((await search.search('aspi', options)).items).toEqual([]);
+    test('requires matching release, product, unique eligible DIN and canonical name', async () => {
+        for (const payload of [
+            { release: '2026-11-02' }, { rxcui: '123' }, { rxnormDisplay: '' }, { rxnormDisplay: 'bad\nlabel' }, { items: [{ din: 'another' }] },
+            { items: [{ din: '00012346' }, { din: '00012346' }] }, { items: null }
+        ]) {
+            const search = new RxNormProductSearch(async () => response(payload), 0);
+            expect(await search.search('aspi', options)).toBeUndefined();
         }
     });
 
@@ -57,7 +68,7 @@ describe('local RxNorm product search', () => {
         const source = new CancellationTokenSource();
         const request = new RxNormProductSearch(fetcher, 100).search('aspi', options, source.token);
         source.cancel();
-        expect((await request).items).toEqual([]);
+        expect(await request).toBeUndefined();
         expect(fetcher).not.toHaveBeenCalled();
         source.dispose();
     });
@@ -65,21 +76,21 @@ describe('local RxNorm product search', () => {
     test('short prefix, HTTP error and offline service return no product suggestions', async () => {
         const fetcher = vi.fn(async () => new Response('', { status: 503 }));
         const search = new RxNormProductSearch(fetcher, 0);
-        expect((await search.search('a', options)).items).toEqual([]);
+        expect(await search.search('a', options)).toBeUndefined();
         expect(fetcher).not.toHaveBeenCalled();
-        expect((await search.search('aspi', options)).items).toEqual([]);
+        expect(await search.search('aspi', options)).toBeUndefined();
         const offline = new RxNormProductSearch(async () => { throw Error('offline'); }, 0);
-        expect((await offline.search('aspi', options)).items).toEqual([]);
+        expect(await offline.search('aspi', options)).toBeUndefined();
     });
 });
 
-async function complete(marked: string, mock = async () => response()) {
+async function complete(marked: string, mock = async () => response(), settings: RxNormSearchOptions = options) {
     vi.stubGlobal('fetch', mock);
     const offset = marked.indexOf('|');
     const text = marked.slice(0, offset) + marked.slice(offset + 1);
     const services = createClinicalDslServices(EmptyFileSystem);
     const provider = services.ClinicalDsl.lsp.CompletionProvider as ClinicalDslCompletionProvider;
-    provider.configureRxNorm(options);
+    provider.configureRxNorm(settings);
     const document = await parseHelper<Model>(services.ClinicalDsl)(text, { validation: true });
     const result = await provider.getCompletion(document, { textDocument: { uri: document.uri.toString() }, position: document.textDocument.positionAt(offset) });
     const item = result?.items.find(candidate => candidate.detail?.includes('RxCUI'));
@@ -100,148 +111,81 @@ function apply(item: CompletionItem, document: Awaited<ReturnType<typeof complet
 
 describe('product completion transactions', () => {
     test.each([
-        ['aspi|', 'Medication Aspirin:'],
-        ['Medication MorningMedication: aspi|', 'Medication MorningMedication:']
-    ])('accepting a bare prefix in %s writes the exact catalog name and ID', async (draft, declaration) => {
+        ['aspi|', 'Med1'], ['Medication MyAlias: aspi|', 'MyAlias'], ['medication aspi|', 'Med1'],
+        ['Medication MyAlias:\n  aspi|', 'MyAlias'],
+        ['Medication MyAlias: product "aspi|rin" rxcui "900002"', 'MyAlias'],
+        ['Medication MyAlias: rxcui \'aspi|rin\' rxnormRelease "2025-01-01"', 'MyAlias'],
+        ['Medication aspi|: rxcui', 'aspi']
+    ])('applies the default outside the Medication line in %s', async (draft, alias) => {
         const result = await complete(draft);
         expect(result.item).toBeDefined();
         const text = apply(result.item!, result.document);
-        expect(text).toBe(`${declaration} product "Aspirin fixture product" rxcui "900001"`);
+        expect(text).toContain(`// @rxnorm ${alias} 900001 2026-10-05 00012346 "Aspirin fixture product"`);
+        const declaration = text.split('\n').find(l => /^medication/i.test(l));
+        expect(declaration).not.toMatch(/rxcui|product "|rxnormRelease/i);
+        expect(text.endsWith('\n')).toBe(true);
+        const parsed = await parseHelper<Model>(result.services.ClinicalDsl)(text);
+        expect(parsed.parseResult.parserErrors).toEqual([]);
+        expect(parsed.parseResult.value.medication[0]).toMatchObject({ name: alias, rxcui: '900001', productName: product.display });
+        expect(result.item?.command?.arguments?.[0]).toMatchObject({ alias, display: product.display, din: '00012346' });
     });
 
-    test('a standalone prefix between declarations creates a collision-free medication and replaces the full word', async () => {
-        const prefix = 'Medication ASPIRIN: dose 1mg route PO frequency QD\nPatient Alice: age 45, condition Fever\n';
-        const suffix = '\nPlan MorningPlan: for Alice prescribe Aspirin_900001';
-        const result = await complete(prefix + 'aspi|rin' + suffix);
+    test('a single default can be applied at an empty colon without losing CRLF or user indentation', async () => {
+        const result = await complete('Patient A: age 42, condition Demo\r\n  Medication Morning:   |',
+            undefined, { ...options, defaultProducts: { Aspirin: defaultProducts.Aspirin } });
         expect(result.item).toBeDefined();
-        const changed = apply(result.item!, result.document);
-        expect(changed).toBe(prefix + 'Medication Aspirin_900001: product "Aspirin fixture product" rxcui "900001"' + suffix);
+        const edited = apply(result.item!, result.document);
+        expect(edited).toContain('\r\n  // @rxnorm Morning');
+        expect(edited).toMatch(/\r\n  Medication Morning:\r\n$/);
+        const ambiguous = await complete('Medication Morning: |');
+        expect(ambiguous.item).toBeUndefined();
     });
 
-    test('bare lookup can select a mixed-case prefix after a completed administration field', async () => {
-        const met = { ...product, display: 'Metformin fixture tablet', rxcui: '900003' };
-        const result = await complete('Medication MorningMedication: dose 20mg, mEtF|ormin route IV frequency PRN',
-            async () => response('metf', { items: [met] }));
-        expect(result.item?.label).toBe(met.display);
+    test('changing an already compact order replaces its identity and removes the old monograph source', async () => {
+        const old = '// @rxnorm Morning 900002 2026-10-05 00055555 "Old product"\n' +
+            '// @monograph Morning 900002 2026-10-05 00055555 ' + 'c'.repeat(64) + '\n';
+        const result = await complete(old + 'Medication Morning: dose 20mg route PO frequency QD aspi|');
+        const text = apply(result.item!, result.document);
+        expect(text.match(/@rxnorm/g)).toHaveLength(1);
+        expect(text).not.toMatch(/900002|00055555|@monograph|Old product/);
+        const parsed = await parseHelper<Model>(result.services.ClinicalDsl)(text);
+        expect(parsed.parseResult.value.medication[0]).toMatchObject({ name: 'Morning', productName: product.display, amount: 20 });
+    });
+
+    test('creates a collision-free alias from a standalone prefix between declarations', async () => {
+        const prefix = 'Medication MED1: dose 1mg route PO frequency QD\nPatient Alice: age 45, condition Fever\n';
+        const suffix = '\nMedication med2: dose 2mg route PO frequency QD\nPlan MorningPlan: for Alice prescribe Med3';
+        const result = await complete(prefix + 'aspi|rin' + suffix);
+        expect(apply(result.item!, result.document)).toBe(prefix + '// @rxnorm Med3 900001 2026-10-05 00012346 "Aspirin fixture product"\nMedication Med3:' + suffix);
+    });
+
+    test('retains existing fields, comments and plan aliases when replacing an inline identity', async () => {
+        const result = await complete('Medication Morning: PRODUCT "Old", rxnormRelease /* provenance */ "2025-01-06",\n' +
+            'rxcui "aspi|", dose 10mg route PO frequency BID\nPlan P: prescribe Morning for A');
         const changed = apply(result.item!, result.document);
+        expect(changed).toContain('/* provenance */');
+        expect(changed).toContain('dose 10mg route PO frequency BID');
+        expect(changed).toContain('prescribe Morning');
+        expect(changed).not.toMatch(/rxnormRelease|product "Old"|rxcui "/i);
         const parsed = await parseHelper<Model>(result.services.ClinicalDsl)(changed);
         expect(parsed.parseResult.parserErrors).toEqual([]);
-        expect(parsed.parseResult.value.medication).toHaveLength(1);
-        expect(parsed.parseResult.value.medication[0]).toMatchObject({
-            name: 'MorningMedication', productName: met.display, rxcui: met.rxcui, amount: 20, unit: 'mg', route: 'IV', frequency: 'PRN'
-        });
+        expect(parsed.parseResult.value.medication[0]).toMatchObject({ name: 'Morning', rxcui: product.rxcui, amount: 10 });
     });
 
-    test('an indented prefix after the medication colon belongs to the existing alias', async () => {
-        const result = await complete('Medication Morning:\n  aspi|');
-        expect(result.item).toBeDefined();
-        const parsed = await parseHelper<Model>(result.services.ClinicalDsl)(apply(result.item!, result.document));
-        expect(parsed.parseResult.parserErrors).toEqual([]);
-        expect(parsed.parseResult.value.medication).toHaveLength(1);
-        expect(parsed.parseResult.value.medication[0]).toMatchObject({ name: 'Morning', productName: product.display, rxcui: product.rxcui });
-    });
-
-    test('searching in a quoted product label updates its paired RxCUI', async () => {
-        const result = await complete('Medication Morning: product "aspi|rin" rxcui "900002"');
-        expect(result.item).toBeDefined();
-        const parsed = await parseHelper<Model>(result.services.ClinicalDsl)(apply(result.item!, result.document));
-        expect(parsed.parseResult.parserErrors).toEqual([]);
-        expect(parsed.parseResult.value.medication[0]).toMatchObject({ name: 'Morning', productName: product.display, rxcui: product.rxcui });
-    });
-
-    test('new prefix becomes readable alias plus durable exact binding', async () => {
-        const result = await complete('medication aspi|');
-        expect(result.item).toBeDefined();
-        const text = apply(result.item!, result.document);
-        expect(text).toBe('medication Aspirin: product "Aspirin fixture product" rxcui "900001"');
-        const parsed = await parseHelper<Model>(result.services.ClinicalDsl)(text);
-        expect(parsed.parseResult.parserErrors).toEqual([]);
-        expect(parsed.parseResult.value.medication[0]).toMatchObject({ rxcui: product.rxcui, productName: product.display });
-        expect(parsed.parseResult.value.medication[0].rxnormRelease).toBeUndefined();
-        expect(parsed.parseResult.value.medication[0].amount).toBeUndefined();
-    });
-
-    test('selecting a product preserves existing alias, fields, order and Plan references', async () => {
-        const result = await complete('medication aspi|: frequency BID dose 10mg route PO strength "10mg" doseForm "Oral Tablet"\nPlan P: for A prescribe aspi');
-        const text = apply(result.item!, result.document);
-        expect(text).toContain('medication aspi: product "Aspirin fixture product" rxcui "900001"');
-        expect(text).toContain('frequency BID dose 10mg route PO strength "10mg" doseForm "Oral Tablet"');
-        expect(text).toContain('prescribe aspi');
-    });
-
-    test('reselection replaces both binding values without duplicate fields', async () => {
-        const result = await complete('medication aspi|: RXNORMRELEASE "2025-01-06" route po RXCUI "900002"');
-        const text = apply(result.item!, result.document);
-        expect(text).toBe('medication aspi: product "Aspirin fixture product" route po RXCUI "900001"');
-    });
-
-    test('typing a product prefix inside rxcui selects for an arbitrary existing alias', async () => {
-        const result = await complete('medication MyMorningMed: route po rxcui "aspi|" dose 10mg frequency bid');
-        const text = apply(result.item!, result.document);
-        expect(text).toBe('medication MyMorningMed: route po product "Aspirin fixture product" rxcui "900001" dose 10mg frequency bid');
-        expect(result.item!.textEdit).toMatchObject({ newText: '900001' });
-    });
-
-    test('accepting a quoted prefix fills an unfinished product field once', async () => {
-        const result = await complete('Medication MorningMedication: product rxcui "aspi|"');
-        const text = apply(result.item!, result.document);
-        expect(text).toBe('Medication MorningMedication: product "Aspirin fixture product" rxcui "900001"');
-        const parsed = await parseHelper<Model>(result.services.ClinicalDsl)(text);
-        expect(parsed.parseResult.parserErrors).toEqual([]);
-    });
-
-    test('rxcui reselection preserves single quotes and migrates the old release field', async () => {
-        const result = await complete("medication MyMorningMed: rxcui 'aspi|rin' rxnormRelease '2025-01-06'");
-        const text = apply(result.item!, result.document);
-        expect(text).toBe('medication MyMorningMed: rxcui \'900001\' product "Aspirin fixture product"');
-        expect(text.match(/rxcui/g)).toHaveLength(1);
-    });
-
-    test('an incomplete binding label gets a value, not a duplicate label', async () => {
-        const result = await complete('medication aspi|: rxcui');
-        expect(apply(result.item!, result.document)).toBe('medication aspi: product "Aspirin fixture product" rxcui "900001"');
-    });
-
-    test('reselection updates the visible product, preserves comments and removes legacy release', async () => {
-        const result = await complete('Medication MorningMedication: PRODUCT "Old", rxnormRelease /* provenance */ "2025-01-06",\n' +
-            '  rxcui "aspi|", dose 10mg route PO frequency BID\nPlan P: prescribe MorningMedication for A');
-        const text = apply(result.item!, result.document);
-        expect(text).toContain('PRODUCT "Aspirin fixture product"');
-        expect(text).toContain('/* provenance */');
-        expect(text).toContain('rxcui "900001", dose 10mg route PO frequency BID');
-        expect(text).toContain('prescribe MorningMedication');
-        expect(text).not.toMatch(/rxnormRelease/i);
-        const parsed = await parseHelper<Model>(result.services.ClinicalDsl)(text);
-        expect(parsed.parseResult.parserErrors).toEqual([]);
-        expect(parsed.parseResult.value.medication[0]).toMatchObject({ productName: product.display, rxcui: product.rxcui });
-    });
-
-    test('copies the chosen label exactly, including punctuation, whitespace and Unicode', async () => {
+    test('keeps an exact Canadian label including quotes, whitespace and Unicode', async () => {
         const display = 'Aspirin "A" \\ B  /  [O\'Brien] µg';
-        const result = await complete('Medication product: doseForm Oral Tablet rxcui "aspi|"',
-            async () => response('aspi', { items: [{ ...product, display }] }));
-        const text = apply(result.item!, result.document);
-        const parsed = await parseHelper<Model>(result.services.ClinicalDsl)(text);
+        const result = await complete('Medication product: doseForm Oral Tablet rxcui "aspi|"', async () => response({ rxnormDisplay: display }));
+        const parsed = await parseHelper<Model>(result.services.ClinicalDsl)(apply(result.item!, result.document));
+        expect(parsed.parseResult.value.medication[0]).toMatchObject({ name: 'product', productName: display, rxcui: product.rxcui });
+    });
+
+    test('bare mixed-case prefix between administration fields resolves the configured identity', async () => {
+        const result = await complete('Medication Morning: dose 20mg, mEtF|ormin route IV frequency PRN',
+            async () => response({ rxnormDisplay: 'Metformin fixture tablet', rxcui: '900003', items: [{ din: '00012347' }] }));
+        expect(result.item?.label).toBe('Metformin');
+        const parsed = await parseHelper<Model>(result.services.ClinicalDsl)(apply(result.item!, result.document));
         expect(parsed.parseResult.parserErrors).toEqual([]);
-        expect(parsed.parseResult.value.medication[0]).toMatchObject({ name: 'product', doseForm: 'Oral Tablet', productName: display, rxcui: product.rxcui });
-    });
-
-    test('a syntax suggestion never inserts the legacy release field', async () => {
-        const result = await complete('medication Test: |');
-        const labels = result.result?.items.map(item => item.label);
-        expect(labels).toContain('product');
-        expect(labels).not.toContain('rxnormRelease');
-    });
-
-    test('new alias avoids existing case-insensitive collisions', async () => {
-        const result = await complete('medication ASPIRIN: dose 1mg route PO frequency QD\nmedication aspi|');
-        expect(apply(result.item!, result.document)).toContain('medication Aspirin_900001:');
-    });
-
-    test('another incomplete Medication does not break alias collision checks', async () => {
-        const result = await complete('medication :\nmedication aspi|');
-        expect(result.item).toBeDefined();
-        expect(apply(result.item!, result.document)).toContain('medication Aspirin: product "Aspirin fixture product" rxcui "900001"');
+        expect(parsed.parseResult.value.medication[0]).toMatchObject({ name: 'Morning', rxcui: '900003', amount: 20, route: 'IV', frequency: 'PRN' });
     });
 
     test('does not query from patient names, plan references, comments or values', async () => {

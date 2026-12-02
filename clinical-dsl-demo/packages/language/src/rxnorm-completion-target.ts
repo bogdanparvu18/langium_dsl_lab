@@ -10,6 +10,16 @@ const declarations = new Set(['patient', 'Patient', 'medication', 'plan', 'show'
 export function findProductTarget(text: string, offset: number, model: AstNode, parsers: Parsers): ProductCompletionTarget | undefined {
     const { tokens, errors } = parsers.Lexer.tokenize(text);
     const index = tokens.findIndex(t => t.startOffset < offset && offset <= t.endOffset! + 1);
+    // Offer a single configured default after a completely empty Medication colon.
+    const empty = /[: \t]/.test(text[offset - 1] ?? '') && AstUtils.streamContents(model).filter(isMedication).find(med => {
+        const node = med.$cstNode;
+        if (!node || !med.name || med.rxcui || node.offset >= offset) return false;
+        const significant = CstUtils.flattenCst(node).filter(t => !t.hidden).toArray();
+        const colon = significant.at(-1);
+        return significant.length === 3 && colon?.text === ':' && colon.end <= offset &&
+            /^[ \t]*$/.test(text.slice(colon.end, offset)) && !errors.some(e => e.offset < offset);
+    });
+    if (empty) return { kind: 'empty', start: offset, end: offset, medication: empty };
     if (index < 0) return undefined; // Whitespace and comments are hidden by the lexer.
     const token = tokens[index];
     const start = token.startOffset;

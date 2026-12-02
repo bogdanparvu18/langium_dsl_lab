@@ -13,7 +13,24 @@ import { createMessageConnection, IPCMessageReader, IPCMessageWriter } from 'vsc
 // Synthetic catalog data: these identifiers are test fixtures, not RxNorm claims.
 const release = '2026-10-05';
 const product = { rxcui: '900001', display: 'aspirin 81 MG Oral Tablet [Synthetic "A"]', tty: 'SCD', release };
-const visibleBinding = { rxcui: product.rxcui, display: product.display };
+const din = '00012346';
+const visibleBinding = { rxcui: product.rxcui, display: product.display, release };
+const defaults = { aspirin: { rxcui: product.rxcui, din } };
+function candidateResponse(p = product) {
+    return { release, rxcui: p.rxcui, rxnormDisplay: p.display, items: [
+        { din: '00012345', drugCode: 1, brandName: 'Synthetic other DIN', ingredients: ['Fixture 81 MG'], forms: ['TABLET'], routes: ['ORAL'], strength: '81 mg' },
+        { din, drugCode: 2, brandName: 'Synthetic matching DIN', ingredients: ['Fixture 81 MG'], forms: ['TABLET'], routes: ['ORAL'], strength: '81 mg' }
+    ] };
+}
+function medicationLine(text) {
+    return text.split(/\r?\n/).find(line => /^\s*medication\b/i.test(line));
+}
+function assertCompact(text, alias, p = product) {
+    assert.ok(text.includes(`// @rxnorm ${alias} ${p.rxcui} ${release} ${din} ${JSON.stringify(p.display)}`), 'Exact catalog identity must survive reload');
+    const line = medicationLine(text);
+    assert.match(line, /^\s*medication\s+\w+:/i);
+    assert.doesNotMatch(line, /\b(product|rxcui|rxnormRelease)\b/i, 'Product details belong outside the Medication line');
+}
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const temporary = await mkdtemp(path.join(os.tmpdir(), 'clinical-autocomplete-flow-'));
 const serverFile = path.join(temporary, 'server.cjs');
@@ -30,9 +47,7 @@ async function catalog(t, handler) {
     const server = createServer(async (request, response) => {
         const url = new URL(request.url, 'http://127.0.0.1');
         requests.push(url);
-        const payload = handler ? await handler(url) : {
-            schemaVersion: '1', release, query: url.searchParams.get('q'), items: [product], hasMore: false
-        };
+        const payload = handler ? await handler(url) : candidateResponse();
         response.writeHead(200, { 'content-type': 'application/json' });
         response.end(JSON.stringify(payload));
     });
@@ -41,7 +56,7 @@ async function catalog(t, handler) {
     return { url: `http://127.0.0.1:${server.address().port}`, requests };
 }
 
-async function languageServer(t, url, configuration) {
+async function languageServer(t, url, configuration, defaultProducts = defaults, defaultProductOnTab = false) {
     const child = fork(serverFile, ['--node-ipc'], { silent: true, execArgv: [] });
     let output = '';
     child.stdout.on('data', chunk => { output += chunk; });
@@ -61,7 +76,7 @@ async function languageServer(t, url, configuration) {
     await connection.sendRequest('initialize', {
         processId: process.pid, rootUri: null, workspaceFolders: [],
         capabilities: configuration ? { workspace: { configuration: true } } : {},
-        initializationOptions: { rxnormSearch: { enabled: true, url, release } }
+        initializationOptions: { defaultProductOnTab, rxnormSearch: { enabled: true, url, release, defaultProducts } }
     });
     await connection.sendNotification('initialized', {});
     async function update(uri, text, version = 1) {
@@ -86,6 +101,9 @@ async function languageServer(t, url, configuration) {
         connection, update,
         complete: (uri, text, offset = text.length, triggerKind = 1) => connection.sendRequest('textDocument/completion', {
             textDocument: { uri }, position: positionAt(text, offset), context: { triggerKind }
+        }),
+        defaultAt: (uri, text, version, offset = text.length) => connection.sendRequest('clinical-dsl/defaultProductAt', {
+            textDocument: { uri }, position: positionAt(text, offset), version
         }),
         preview: (uri, version) => connection.sendRequest('clinical-dsl/getShowPlans', { uri, version })
     };
@@ -113,7 +131,9 @@ function applyCompletion(text, item) {
     return text;
 }
 function selected(result) {
-    const item = result?.items?.find(item => item.label.includes(product.display));
+    const matches = result?.items?.filter(item => item.command?.command === 'clinical-dsl.monograph.afterAcceptance') ?? [];
+    assert.equal(matches.length, 1, 'Exactly one configured product is offered');
+    const [item] = matches;
     assert.ok(item, `Expected synthetic product among ${JSON.stringify(result?.items?.map(item => item.label))}`);
     return item;
 }
@@ -123,7 +143,7 @@ test('typing only a product prefix on a new line can create a medication', { tim
     const server = await languageServer(t, backend.url);
     const uri = 'file:///rxnorm-flow/bare-new.clinical';
     const before = 'Patient Alice: age 45, condition Fever\n';
-    const after = '\nPlan P: for Alice prescribe aspirin';
+    const after = '\nPlan P: for Alice prescribe Med1';
     await server.update(uri, before + 'a' + after);
     const initial = await server.complete(uri, before + 'a' + after, before.length + 1);
     assert.equal(initial?.isIncomplete, true);
@@ -131,68 +151,69 @@ test('typing only a product prefix on a new line can create a medication', { tim
     const text = before + 'aSpI' + after;
     await server.update(uri, text, 2);
     const item = selected(await server.complete(uri, text, before.length + 4, 3));
-    assert.equal(backend.requests[0].searchParams.get('q'), 'aspi');
-    assert.deepEqual(item.command, {
-        title: 'Find Canadian product monograph', command: 'clinical-dsl.monograph.afterAcceptance',
-        arguments: [{ uri, alias: 'aspirin', rxcui: product.rxcui, display: product.display, release }]
-    });
-    assert.equal(applyCompletion(text, item),
-        before + `Medication aspirin: product ${JSON.stringify(product.display)} rxcui "${product.rxcui}"` + after);
+    assert.equal(backend.requests[0].pathname, '/canadian-products');
+    assert.equal(backend.requests[0].searchParams.get('rxcui'), product.rxcui);
+    assert.deepEqual(item.command.arguments, [{ uri, alias: 'Med1', rxcui: product.rxcui, display: product.display, release, din }]);
+    const completed = applyCompletion(text, item);
+    assertCompact(completed, 'Med1');
+    assert.equal(medicationLine(completed).trim(), 'Medication Med1:');
+    assert.ok(completed.startsWith(before) && completed.endsWith(after));
 });
 
-test('a real completion invokes the monograph command for the bound alias after its edits', { timeout: 15000 }, async t => {
-    const editor = await monographEditor(t);
-    const lsp = await languageServer(t, editor.origin);
-    const draft = 'Medication MorningMedication: 5 mg, ExAm, route PO frequency PRN';
-    await lsp.update(editor.uri, draft);
-    const suggestions = await lsp.complete(editor.uri, draft, draft.indexOf('ExAm') + 4);
-    const item = suggestions.items.find(entry => entry.label === 'Example 20 MG Oral Tablet');
-    assert.deepEqual(editor.requests.map(entry => entry.path), ['/products']);
-    const applied = applyCompletion(draft, item);
-    editor.edit(applied);
-    await lsp.update(editor.uri, applied, 2);
-    // VS Code executes an LSP CompletionItem's command after applying the primary and additional edits.
-    await editor.commands.get(item.command.command)(...item.command.arguments);
-    assert.deepEqual(editor.requests.map(entry => entry.path), ['/products', '/canadian-products', '/monograph']);
-    assert.equal(editor.opened[0].searchParams.get('din'), '00012346');
-    assert.equal(editor.opened[0].hash, '#page=14');
-    assert.equal(editor.document.getText().split('\n').slice(1).join('\n'), applied);
-    assert.match(editor.document.getText(), /^\/\/ @monograph MorningMedication /);
-    assert.match(applied, /MorningMedication: 5 mg/);
-});
-
-test('a bare prefix, native acceptance and confirmed DIN insert editable values consumed by the language server', { timeout: 15000 }, async t => {
+test('the configured DIN fills four editable fields without a picker and the plan survives reopening', { timeout: 15000 }, async t => {
     const editor = await monographEditor(t, { info: { regimenSuggestions: [{ dose: '20 mg', frequency: 'q4-6h PRN',
         page: 16, context: 'Synthetic adult dosage section', evidence: 'Fixture regimen for the selected strength.' }] },
         noticeAction: () => undefined });
-    const lsp = await languageServer(t, editor.origin);
-    await lsp.update(editor.uri, 'exam');
-    const completion = (await lsp.complete(editor.uri, 'exam')).items.find(item => item.label === 'Example 20 MG Oral Tablet');
-    assert.ok(completion);
-    editor.edit(applyCompletion('exam', completion));
-    await editor.commands.get(completion.command.command)(...completion.command.arguments);
+    const lsp = await languageServer(t, editor.origin, undefined, { example: { rxcui: '900001', din } }, true);
+    const draft = 'Medication MorningMedication: eXam';
+    await lsp.update(editor.uri, draft);
+    const menu = await lsp.complete(editor.uri, draft);
+    assert.ok(!menu?.items?.some(item => item.command?.command === 'clinical-dsl.monograph.afterAcceptance'));
+    assert.equal(await lsp.defaultAt(editor.uri, draft, 0), null, 'Ignore a Tab request from an older editor version');
+    const item = await lsp.defaultAt(editor.uri, draft, 1);
+    assert.equal(item?.command?.command, 'clinical-dsl.monograph.afterAcceptance');
+    const accepted = applyCompletion(draft, item);
+    editor.edit(accepted);
+    await editor.commands.get(item.command.command)(...item.command.arguments);
+    assert.deepEqual(editor.picks, []);
+    const confirmed = editor.requests.filter(entry => entry.path === '/monograph');
+    assert.equal(confirmed.length, 1);
+    assert.equal(confirmed[0].query.din, din);
     const filled = editor.document.getText();
-    assert.match(filled, /dose 20 mg frequency 4-6H PRN$/);
-    const alias = completion.command.arguments[0].alias;
-    const plan = medication => `Patient Alice: age 45, condition Fever\n${medication} route PO\nPlan P: prescribe ${alias} for Alice\nshow P`;
-    await lsp.update(editor.uri, plan(filled), 2);
-    const medication = JSON.parse((await lsp.preview(editor.uri, 2)).items[0].json).medication;
-    assert.deepEqual(medication.dose, { amount: 20, unit: 'mg' });
-    assert.equal(medication.frequency, 'Q4-6H PRN');
-    const changed = filled.replace('dose 20 mg frequency 4-6H PRN', 'dose 10 mg frequency 6H');
-    await lsp.update(editor.uri, plan(changed), 3);
-    const edited = JSON.parse((await lsp.preview(editor.uri, 3)).items[0].json).medication;
-    assert.deepEqual(edited.dose, { amount: 10, unit: 'mg' });
-    assert.equal(edited.frequency, 'Q6H');
+    assertCompact(filled, 'MorningMedication', { rxcui: '900001', display: 'Example 20 MG Oral Tablet' });
+    assert.equal(medicationLine(filled), 'Medication MorningMedication: dose 20 mg route PO frequency 4-6H PRN strength 20 mg');
+    const plan = `Patient Alice: age 45, condition Fever\n${filled}\nPlan P: prescribe MorningMedication for Alice\nshow P`;
+    const changed = plan.replace('dose 20 mg', 'dose 10 mg').replace('frequency 4-6H PRN', 'frequency 6H PRN');
+    await lsp.update(editor.uri, changed, 2);
+    const parsed = JSON.parse((await lsp.preview(editor.uri, 2)).items[0].json).medication;
+    assert.deepEqual(parsed.dose, { amount: 10, unit: 'mg' });
+    assert.equal(parsed.frequency, 'Q6H PRN');
+    assert.equal(parsed.productStrength, '20 mg');
+    assert.equal(parsed.route, 'PO');
+    assert.equal(parsed.productBinding.rxcui, '900001');
+    await lsp.connection.sendNotification('textDocument/didClose', { textDocument: { uri: editor.uri } });
+    await lsp.update(editor.uri, changed);
+    assert.deepEqual(JSON.parse((await lsp.preview(editor.uri, 1)).items[0].json).medication, parsed);
+});
+
+test('an unmatched prefix and ambiguous configured keys offer no arbitrary product', { timeout: 10000 }, async t => {
+    const backend = await catalog(t);
+    const server = await languageServer(t, backend.url, undefined, {
+        alpha: { rxcui: '900001', din }, alpine: { rxcui: '900002', din: '00002345' }
+    });
+    const uri = 'file:///rxnorm-flow/ambiguous.clinical';
+    for (const [i, prefix] of ['unknown', 'al'].entries()) {
+        await server.update(uri, prefix, i + 1);
+        const result = await server.complete(uri, prefix);
+        assert.ok(!result?.items?.some(item => item.command?.command === 'clinical-dsl.monograph.afterAcceptance'));
+    }
+    assert.equal(backend.requests.length, 0);
 });
 
 test('a bare prefix in a bound Medication updates the selected name and ID and retains its Plan', { timeout: 15000 }, async t => {
     const met = { ...product, display: 'Metformin fixture tablet', rxcui: '900003' };
-    const backend = await catalog(t, url => ({
-        schemaVersion: '1', release, query: url.searchParams.get('q'),
-        items: [{ ...met, display: 'Metformin alternative fixture tablet', rxcui: '900004' }, met], hasMore: false
-    }));
-    const server = await languageServer(t, backend.url);
+    const backend = await catalog(t, () => candidateResponse(met));
+    const server = await languageServer(t, backend.url, undefined, { Metformin: { rxcui: met.rxcui, din } });
     const uri = 'file:///rxnorm-flow/bare-reselection.clinical';
     const text = 'Patient Alice: age 45, condition Fever\n' +
         'Medication MorningMedication: dose 10mg, mEtFormin, product "Old label" rxcui "900002" rxnormRelease /* keep */ "2025-01-01" route PO frequency BID\n' +
@@ -200,20 +221,18 @@ test('a bare prefix in a bound Medication updates the selected name and ID and r
     await server.update(uri, text);
     const offset = text.indexOf('mEtF') + 4;
     const result = await server.complete(uri, text, offset);
-    const item = result?.items?.find(entry => entry.label === met.display);
-    assert.ok(item, 'The product selected from a generic prefix should be offered');
-    assert.equal(backend.requests[0].searchParams.get('q'), 'metf');
+    const item = selected(result);
+    assert.equal(backend.requests[0].searchParams.get('rxcui'), met.rxcui);
     const changed = applyCompletion(text, item);
-    assert.doesNotMatch(changed, /rxnormRelease|900002|900004|Old label|mEtFormin/);
+    assert.doesNotMatch(medicationLine(changed), /rxnormRelease|900002|Old label|mEtFormin/i);
     assert.ok(changed.includes('/* keep */'));
-    assert.equal((changed.match(/\bproduct\b/gi) ?? []).length, 1);
-    assert.equal((changed.match(/\brxcui\b/gi) ?? []).length, 1);
+    assertCompact(changed, 'MorningMedication', met);
     await server.update(uri, changed, 2);
     const preview = await server.preview(uri, 2);
     assert.equal(preview.items[0].error, undefined);
     const medication = JSON.parse(preview.items[0].json).medication;
     assert.equal(medication.name, 'MorningMedication');
-    assert.deepEqual(medication.productBinding, { display: met.display, rxcui: met.rxcui });
+    assert.deepEqual(medication.productBinding, { display: met.display, rxcui: met.rxcui, release });
     assert.deepEqual(medication.dose, { amount: 10, unit: 'mg' });
     assert.equal(medication.route, 'PO');
     assert.equal(medication.frequency, 'BID');
@@ -226,12 +245,9 @@ test('typing a prefix, accepting its edits and reopening preserves exact product
     const draft = 'mEdIcAtIoN aSpI';
     await server.update(uri, draft);
     const completed = applyCompletion(draft, selected(await server.complete(uri, draft)));
-    assert.match(completed, /rxcui\s+"900001"/);
-    assert.ok(completed.includes(JSON.stringify(product.display)), 'The full catalog label should be readable in the source');
-    assert.doesNotMatch(completed, /\brxnormRelease\b/i);
-    assert.doesNotMatch(completed, /\b(?:dose|route|frequency)\b/i, 'Product choice must not invent administration details');
-    const alias = /^medication\s+(\w+)/i.exec(completed)[1];
-    const text = `Patient Alice: age 45, condition Fever\n${completed} dose 10mg route PO frequency BID\nPlan DemoPlan: for Alice prescribe ${alias}\nshow DemoPlan`;
+    const alias = /^medication\s+(\w+)/i.exec(medicationLine(completed))[1];
+    assertCompact(completed, alias);
+    const text = `Patient Alice: age 45, condition Fever\n${completed.trimEnd()} dose 10mg route PO frequency BID\nPlan DemoPlan: for Alice prescribe ${alias}\nshow DemoPlan`;
     await server.update(uri, text, 2);
     const preview = await server.preview(uri, 2);
     assert.equal(preview.items[0].error, undefined);
@@ -242,10 +258,10 @@ test('typing a prefix, accepting its edits and reopening preserves exact product
     await server.update(uri, text);
     assert.deepEqual(JSON.parse((await server.preview(uri, 1)).items[0].json).medication, medication);
     assert.equal(backend.requests.length, 1);
-    assert.equal(backend.requests[0].pathname, '/products');
-    assert.equal(backend.requests[0].searchParams.get('q'), 'aspi');
+    assert.equal(backend.requests[0].pathname, '/canadian-products');
+    assert.equal(backend.requests[0].searchParams.get('rxcui'), product.rxcui);
     assert.equal(backend.requests[0].searchParams.get('release'), release);
-    assert.deepEqual([...backend.requests[0].searchParams.keys()].sort(), ['limit', 'q', 'release']);
+    assert.deepEqual([...backend.requests[0].searchParams.keys()].sort(), ['release', 'rxcui'].sort());
 });
 
 test('selecting another product preserves the existing alias, Plan references and administration fields', { timeout: 15000 }, async t => {
@@ -258,7 +274,7 @@ test('selecting another product preserves the existing alias, Plan references an
     const changed = applyCompletion(text, selected(await server.complete(uri, text, cursor)));
     assert.match(changed, /Medication aspiAlias:/);
     assert.match(changed, /prescribe aspiAlias/);
-    assert.equal((changed.match(/\brxcui\b/g) ?? []).length, 1);
+    assertCompact(changed, 'aspiAlias');
     assert.doesNotMatch(changed, /\brxnormRelease\b|2025-01-01/i);
     assert.ok(changed.includes('/* keep this note */'));
     await server.update(uri, changed, 2);
@@ -279,17 +295,14 @@ test('product search inside the RxCUI field works for an arbitrary existing alia
     const draft = 'Medication MorningMedication: rxcui "aspi"';
     await server.update(uri, draft);
     const item = selected(await server.complete(uri, draft, draft.indexOf('aspi') + 4));
-    assert.equal(applyCompletion(draft, item),
-        `Medication MorningMedication: product ${JSON.stringify(product.display)} rxcui "${product.rxcui}"`);
+    assertCompact(applyCompletion(draft, item), 'MorningMedication');
     const text = `Patient Alice: age 45, condition Fever\nMedication MorningMed: dose 10mg rxcui "aspi" product "Old catalog label" route PO frequency BID\nPlan DemoPlan: prescribe MorningMed for Alice\nshow DemoPlan`;
     await server.update(uri, text, 2);
     const changed = applyCompletion(text, selected(await server.complete(uri, text, text.indexOf('aspi') + 4)));
     assert.match(changed, /Medication MorningMed:/);
     assert.match(changed, /prescribe MorningMed/);
     assert.doesNotMatch(changed, /Old catalog label|\brxnormRelease\b/i);
-    assert.match(changed, /\brxcui\s+"900001"/i);
-    assert.ok(changed.includes(JSON.stringify(product.display)));
-    assert.equal((changed.match(/\bproduct\s+"/gi) ?? []).length, 1);
+    assertCompact(changed, 'MorningMed');
     await server.update(uri, changed, 3);
     const preview = await server.preview(uri, 3);
     assert.equal(preview.items[0].error, undefined);
@@ -300,10 +313,7 @@ test('product search inside the RxCUI field works for an arbitrary existing alia
 });
 
 test('non-product or wrong-release search responses cannot insert a binding', { timeout: 15000 }, async t => {
-    const backend = await catalog(t, url => ({
-        schemaVersion: '1', release, query: url.searchParams.get('q'),
-        items: [{ ...product, tty: 'IN', release: '2025-01-01' }], hasMore: false
-    }));
+    const backend = await catalog(t, () => ({ ...candidateResponse(), release: '2025-01-01' }));
     const server = await languageServer(t, backend.url);
     const uri = 'file:///rxnorm-flow/invalid.clinical';
     const text = 'medication aspi';
@@ -321,7 +331,7 @@ for (const otherDocument of [false, true]) {
         const backend = await catalog(t, async url => {
             received();
             await responseAllowed;
-            return { schemaVersion: '1', release, query: url.searchParams.get('q'), items: [product], hasMore: false };
+            return candidateResponse();
         });
         const server = await languageServer(t, backend.url);
         const uri = 'file:///rxnorm-flow/slow.clinical';
@@ -350,22 +360,16 @@ for (const otherDocument of [false, true]) {
     });
 }
 
-test('a synonym hit remains visible even when the product display does not start with the typed prefix', { timeout: 10000 }, async t => {
+test('a configured brand prefix can match a default whose official display starts with an ingredient', { timeout: 10000 }, async t => {
     const synonymProduct = { ...product, display: 'Acetyl synthetic synonym product' };
-    const backend = await catalog(t, url => ({
-        schemaVersion: '1', release, query: url.searchParams.get('q'), items: [synonymProduct], hasMore: false
-    }));
+    const backend = await catalog(t, () => candidateResponse(synonymProduct));
     const server = await languageServer(t, backend.url);
     const uri = 'file:///rxnorm-flow/synonym.clinical';
     const text = 'medication aspi';
     await server.update(uri, text);
-    const result = await server.complete(uri, text);
-    const item = result?.items?.find(item => item.label.includes(synonymProduct.display));
-    assert.ok(item, 'Backend synonym matches should remain suggestions');
-    assert.match(item.filterText ?? item.label, /^aspi/i, 'VS Code filtering must retain the synonym result');
-    const changed = applyCompletion(text, item);
-    assert.match(changed, /rxcui\s+"900001"/);
-    assert.ok(changed.includes(JSON.stringify(synonymProduct.display)));
+    const item = selected(await server.complete(uri, text));
+    assert.match(item.filterText ?? item.label, /^aspi/i);
+    assertCompact(applyCompletion(text, item), 'Med1', synonymProduct);
 });
 
 test('autocomplete honors document-scoped RxNorm settings from the language client', { timeout: 10000 }, async t => {
@@ -374,7 +378,7 @@ test('autocomplete honors document-scoped RxNorm settings from the language clie
     const server = await languageServer(t, backend.url, item => {
         if (item.section !== 'clinicalDsl.rxnorm') return {};
         observedScopes.push(item.scopeUri);
-        return { searchEnabled: item.scopeUri.endsWith('enabled.clinical'), searchUrl: backend.url, release };
+        return { searchEnabled: item.scopeUri.endsWith('enabled.clinical'), searchUrl: backend.url, release, defaultProducts: defaults };
     });
     const draft = 'medication aspi';
     const disabled = 'file:///rxnorm-flow/disabled.clinical';
@@ -421,7 +425,7 @@ test('an unresponsive client configuration request cannot block document parsing
         assert.equal(backend.requests.length, 0);
     } finally {
         clearTimeout(timeout);
-        releaseSettings({ searchEnabled: true, searchUrl: backend.url, release });
+        releaseSettings({ searchEnabled: true, searchUrl: backend.url, release, defaultProducts: defaults });
     }
 });
 
@@ -434,9 +438,9 @@ test('bridge export retains a selected product after editor completion', { timeo
     const uri = 'file:///rxnorm-flow/export.clinical';
     await server.update(uri, draft);
     const completed = applyCompletion(draft, selected(await server.complete(uri, draft)));
-    const alias = /^medication\s+(\w+)/i.exec(completed)[1];
+    const alias = /^medication\s+(\w+)/i.exec(medicationLine(completed))[1];
     const input = path.join(temporary, 'completed.clinical');
-    const text = `Patient Alice: age 45, condition Fever\n${completed} dose 10mg route PO frequency BID\nPlan DemoPlan: for Alice prescribe ${alias}\nshow DemoPlan`;
+    const text = `Patient Alice: age 45, condition Fever\n${completed.trimEnd()} dose 10mg route PO frequency BID\nPlan DemoPlan: for Alice prescribe ${alias}\nshow DemoPlan`;
     await writeFile(input, text);
     const { exportDocument } = await import(pathToFileURL(path.join(process.env.SCALA_BRIDGE_ROOT, 'bridge/export-ast.mjs')).href);
     const request = await exportDocument({ langiumRoot: root, input, release });

@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { CstUtils, EmptyFileSystem, GrammarUtils, type AstNode } from 'langium';
 import {
     createClinicalDslServices, findProductTarget, normalizeFrequency, isMedication, isPatient, isPlan, isDisplayPlan,
-    type Medication, type Model, type Plan
+    type Medication, type Model, type Plan, type ProductCompletionTarget
 } from 'clinical-dsl-language';
 
 // Local parsing uses the same comment, string and field rules as the editor.
@@ -17,6 +17,10 @@ export function parseClinicalDocumentResult(text: string) {
 }
 export function parseClinicalDocument(text: string): Model {
     return parseClinicalDocumentResult(text).value;
+}
+
+export function productTargetAt(text: string, offset: number, model = parseClinicalDocument(text)): ProductCompletionTarget | undefined {
+    return findProductTarget(text, offset, model, localParser());
 }
 
 const fieldNames = new Set(['dose', 'strength', 'doseform', 'route', 'frequency', 'product', 'rxcui', 'rxnormrelease', 'for', 'prescribe']);
@@ -54,7 +58,8 @@ function medicationHelp(node: Medication, field: string | undefined): string {
     if (!present.dose) missing.push('dose');
     if (!present.route) missing.push('route');
     if (!present.frequency) missing.push('frequency');
-    if (present.strength && !present.doseForm) missing.push('doseForm (required with strength)');
+    const needsForm = present.strength && !present.doseForm && !(node.productName?.trim() && /^[1-9]\d{0,19}$/.test(node.rxcui ?? ''));
+    if (needsForm) missing.push('doseForm (required with strength)');
     if (present.doseForm && !present.strength) missing.push('strength (required with doseForm)');
     const binding = node.productName !== undefined || node.rxcui !== undefined || node.rxnormRelease !== undefined ||
         field === 'product' || field === 'rxcui';
@@ -68,14 +73,16 @@ function medicationHelp(node: Medication, field: string | undefined): string {
     if (!present.dose) missingExamples.push('dose 10mg');
     if (!present.route) missingExamples.push('route PO');
     if (!present.frequency) missingExamples.push('frequency BID');
-    if (present.strength && !present.doseForm) missingExamples.push('doseForm Oral Tablet');
+    if (needsForm) missingExamples.push('doseForm Oral Tablet');
     if (present.doseForm && !present.strength) missingExamples.push('strength 325mg');
     const bindingExample = 'product "Demo tablet" rxcui "900001" (fictional example)';
     if (missingProduct || missingId) missingExamples.push(bindingExample);
     const completionExample = missingExamples.length ? ` To complete, for example: ${missingExamples.join(', ')}.` : '';
-    const selection = `Type a prefix directly after the colon, for example Medication ${node.name || 'DemoMed'}: aspi. Choose a product and press Tab to insert its full RxNorm name and RxCUI. Ctrl+Space opens the list.`;
+    const selection = `Type a prefix directly after the colon, for example Medication ${node.name || 'DemoMed'}: tyle. Press Tab to use the configured default. Product Details shows its name and identifiers.`;
     let example = selection;
-    if (field === 'strength') example = 'Product strength example: strength 325mg; include doseForm too, for example doseForm Oral Tablet.';
+    if (field === 'strength') example = node.productName && node.rxcui
+        ? 'Product strength example: strength 325 mg. Product Details identifies the bound product.'
+        : 'Product strength example: strength 325mg; include doseForm too, for example doseForm Oral Tablet.';
     else if (field === 'doseform') example = 'Dose form example: doseForm Oral Tablet or doseForm "Metered Dose Inhaler"; include strength too, for example strength 325mg.';
     else if (field === 'route') example = 'Route example: route PO. Other routes: IV, IM, SC, PR, SL, BUCC.';
     else if (field === 'frequency') example = 'Frequency example: frequency BID. An interval may include an hour range and PRN, for example frequency 4-6H PRN.';
@@ -106,11 +113,11 @@ function planHelp(node: Plan, field: string | undefined, model: Model): string {
 
 export function contextHelpMessage(text: string, offset: number): string {
     const model = parseClinicalDocument(text);
-    const target = findProductTarget(text, offset, model, localParser());
+    const target = productTargetAt(text, offset, model);
     if (target?.kind === 'standalone') {
-        return 'Type a product prefix on its own line, for example aspi. Choose a product and press Tab. The editor creates a Medication declaration with the full product name and RxCUI, for example Medication Demo: product "Demo tablet" rxcui "900001" (fictional).';
+        return 'Type a product prefix on its own line, for example tyle, then press Tab to use its configured default. The Medication declaration shows dose, route, frequency and strength. Product Details shows the product identity.';
     }
-    if (target?.kind === 'bare') return medicationHelp(target.medication, 'product');
+    if (target?.kind === 'bare') return medicationHelp(target.medication, undefined);
     const declarations: AstNode[] = [...model.patient, ...model.medication, ...model.plan, ...model.display]
         .filter(node => node.$cstNode).sort((a, b) => a.$cstNode!.offset - b.$cstNode!.offset);
     // The AST supplies the entire declaration, including suffix fields and
@@ -121,7 +128,7 @@ export function contextHelpMessage(text: string, offset: number): string {
     if (isPlan(node)) return planHelp(node, field, model);
     if (isPatient(node)) return 'Patient NAME: age NUMBER, condition IDENTIFIER';
     if (isDisplayPlan(node)) return 'show PLAN — selects a plan for JSON preview and RxNorm export.';
-    return 'Type a prefix such as aspi and press Tab on a product suggestion to create a Medication declaration. You can also start with Medication DemoMed: dose 10mg, route PO, frequency BID.';
+    return 'Type a prefix such as tyle and press Tab to create a Medication with its configured default. You can also start with Medication DemoMed: dose 10mg, route PO, frequency BID.';
 }
 
 /** The key binding consumes ? before it reaches the document or language server. */

@@ -79,7 +79,22 @@
                     "type": "boolean",
                     "default": true,
                     "scope": "resource",
-                    "description": "Suggest RxNorm products from a typed prefix such as aspi on a new line or in a Medication declaration. Requires the local Scala product-search service."
+                    "description": "Complete the configured default product from a typed prefix on a new line or in a Medication declaration. Requires the local Scala product-search service."
+                },
+                "clinicalDsl.rxnorm.defaultProducts": {
+                    "type": "object",
+                    "scope": "resource",
+                    "default": { "Tylenol": { "rxcui": "209459", "din": "00559407" } },
+                    "additionalProperties": {
+                        "type": "object",
+                        "required": ["rxcui", "din"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "rxcui": { "type": "string", "pattern": "^[1-9][0-9]{0,19}$" },
+                            "din": { "type": "string", "pattern": "^[0-9]{8}$" }
+                        }
+                    },
+                    "description": "Preferred product by medication shortcut. A unique prefix uses its exact RxCUI and Canadian DIN from the local catalogs."
                 },
                 "clinicalDsl.rxnorm.searchUrl": {
                     "type": "string",
@@ -134,6 +149,11 @@
             }
         },
         "keybindings": [
+            {
+                "key": "tab",
+                "command": "clinical-dsl.product.applyDefault",
+                "when": "editorTextFocus && editorLangId == clinical-dsl && clinicalDsl.canApplyDefaultProduct && !editorReadonly && !editorTabMovesFocus && !inSnippetMode"
+            },
             {
                 "command": "clinical-dsl.contextHelp",
                 "key": "shift+/",

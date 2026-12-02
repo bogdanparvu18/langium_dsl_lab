@@ -1,8 +1,29 @@
 import type { CancellationToken } from 'vscode-languageserver';
 
-export interface RxNormSearchOptions { enabled: boolean; url: string; release: string }
-export interface RxNormProduct { rxcui: string; display: string; tty: 'SCD' | 'SBD'; release: string }
-export interface RxNormProductResults { items: RxNormProduct[]; hasMore: boolean }
+export interface RxNormSearchOptions { enabled: boolean; url: string; release: string; defaultProducts?: unknown }
+type ProductId = { rxcui: string; din: string };
+export interface RxNormProduct extends ProductId { name: string; display: string; release: string }
+
+const tylenolDefault = { Tylenol: { rxcui: '209459', din: '00559407' } };
+
+function matchesId(value: unknown): value is ProductId {
+    if (!value || typeof value !== 'object') return false;
+    const id = value as Partial<ProductId>;
+    return typeof id.rxcui === 'string' && /^[1-9][0-9]{0,19}$/.test(id.rxcui) &&
+        typeof id.din === 'string' && /^[0-9]{8}$/.test(id.din);
+}
+
+export function matchDefaultProduct(prefix: string, configured: unknown = tylenolDefault) {
+    if (!configured || typeof configured !== 'object' || Array.isArray(configured)) return undefined;
+    const query = prefix.normalize('NFKC').trim().toLowerCase();
+    if ((query && query.length < 2) || query.length > 100) return undefined;
+    const options = Object.entries(configured).flatMap(([name, id]) =>
+        name.trim() && name.length <= 100 && !/[\u0000-\u001f]/.test(name) && matchesId(id)
+            ? [{ name, key: name.normalize('NFKC').trim().toLowerCase(), rxcui: id.rxcui, din: id.din }] : []);
+    const exact = options.filter(p => p.key === query);
+    const matches = exact.length ? exact : options.filter(p => p.key.startsWith(query));
+    return matches.length === 1 ? matches[0] : undefined;
+}
 
 /** Only a loopback terminology endpoint is accepted. No source document is sent. */
 export function searchOptions(value: unknown): RxNormSearchOptions | undefined {
@@ -15,15 +36,13 @@ export function searchOptions(value: unknown): RxNormSearchOptions | undefined {
         const url = new URL(options.url);
         if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(url.hostname) ||
             url.username || url.password || url.search || url.hash || url.pathname !== '/') return undefined;
-        return { enabled: true, url: url.origin, release: options.release };
+        return { enabled: true, url: url.origin, release: options.release, defaultProducts: options.defaultProducts };
     } catch { return undefined; }
 }
 
-const EMPTY: RxNormProductResults = { items: [], hasMore: false };
-
-/** Short-lived prefix results; not a clinical-resolution cache. */
+/** Cache only recently verified exact defaults within a single catalog release. */
 export class RxNormProductSearch {
-    private readonly cache = new Map<string, { expires: number; result: RxNormProductResults }>();
+    private readonly cache = new Map<string, { expires: number; display: string }>();
     constructor(
         private readonly fetcher: typeof fetch = globalThis.fetch,
         private readonly debounceMs = 200,
@@ -32,12 +51,14 @@ export class RxNormProductSearch {
 
     clear(): void { this.cache.clear(); }
 
-    async search(query: string, options: RxNormSearchOptions, token?: CancellationToken): Promise<RxNormProductResults> {
-        const normalized = query.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
-        if (!searchOptions(options) || normalized.length < 2 || normalized.length > 100 || token?.isCancellationRequested) return EMPTY;
-        const key = JSON.stringify([options.url, options.release, normalized]);
+    async search(query: string, options: RxNormSearchOptions, token?: CancellationToken): Promise<RxNormProduct | undefined> {
+        const selected = matchDefaultProduct(query, options.defaultProducts);
+        if (!searchOptions(options) || !selected || token?.isCancellationRequested) return;
+        const { name, rxcui, din } = selected;
+        const identity = { name, rxcui, din, release: options.release };
+        const key = JSON.stringify([options.url, options.release, rxcui, din]);
         const cached = this.cache.get(key);
-        if (cached && cached.expires > Date.now()) return cached.result;
+        if (cached && cached.expires > Date.now()) return { ...identity, display: cached.display };
         this.cache.delete(key);
         const controller = new AbortController();
         const subscription = token?.onCancellationRequested(() => controller.abort());
@@ -49,37 +70,25 @@ export class RxNormProductSearch {
                 controller.signal.addEventListener('abort', finish, { once: true });
                 if (controller.signal.aborted) finish();
             });
-            if (controller.signal.aborted) return EMPTY;
+            if (controller.signal.aborted) return;
             timeout = setTimeout(() => controller.abort(), this.timeoutMs);
-            const url = new URL('/products', options.url);
+            const url = new URL('/canadian-products', options.url);
             url.searchParams.set('release', options.release);
-            url.searchParams.set('q', normalized);
-            url.searchParams.set('limit', '20');
-            const response = await this.fetcher(url, { signal: controller.signal, redirect: 'error', headers: { Accept: 'application/json' } });
-            if (!response.ok || controller.signal.aborted) return EMPTY;
-            // The bounded response avoids retaining an unexpectedly large terminology dump.
+            url.searchParams.set('rxcui', rxcui);
+            const response = await this.fetcher(url, { signal: controller.signal, redirect: 'error', headers: { Accept: 'application/json', 'X-Aurora-Client': 'vscode' } });
+            if (!response.ok || controller.signal.aborted) return;
             const raw = await response.text();
-            if (raw.length > 100_000 || controller.signal.aborted) return EMPTY;
+            if (raw.length > 1_000_000 || controller.signal.aborted) return;
             const payload = JSON.parse(raw);
-            if (payload?.schemaVersion !== '1' || payload.release !== options.release || payload.query !== normalized ||
-                !Array.isArray(payload.items) || payload.items.length > 20 || typeof payload.hasMore !== 'boolean') return EMPTY;
-            const ids = new Set<string>();
-            const valid = payload.items.every((item: RxNormProduct) => {
-                if (!item || typeof item.rxcui !== 'string' || !/^[1-9][0-9]{0,19}$/.test(item.rxcui) ||
-                    typeof item.display !== 'string' || !item.display.trim() || item.display.length > 2000 ||
-                    !['SCD', 'SBD'].includes(item.tty) || item.release !== options.release || ids.has(item.rxcui)) return false;
-                ids.add(item.rxcui);
-                return true;
-            });
-            if (!valid || controller.signal.aborted) return EMPTY;
-            const result: RxNormProductResults = {
-                items: payload.items.map((item: RxNormProduct) => ({ rxcui: item.rxcui, display: item.display, tty: item.tty, release: item.release })),
-                hasMore: payload.hasMore
-            };
+            if (payload?.release !== options.release || payload.rxcui !== rxcui || !Array.isArray(payload.items) ||
+                typeof payload.rxnormDisplay !== 'string' || !payload.rxnormDisplay.trim() || payload.rxnormDisplay.length > 2000 ||
+                /[\u0000-\u001f\u007f\u2028\u2029]/.test(payload.rxnormDisplay) ||
+                payload.items.filter((p: { din?: string } | null) => p?.din === din).length !== 1) return;
+            const display = payload.rxnormDisplay as string;
             if (this.cache.size >= 100) this.cache.delete(this.cache.keys().next().value!);
-            this.cache.set(key, { expires: Date.now() + 60_000, result });
-            return result;
-        } catch { return EMPTY; }
+            this.cache.set(key, { expires: Date.now() + 60_000, display });
+            return { ...identity, display };
+        } catch { return; }
         finally { if (timeout) clearTimeout(timeout); subscription?.dispose(); }
     }
 }

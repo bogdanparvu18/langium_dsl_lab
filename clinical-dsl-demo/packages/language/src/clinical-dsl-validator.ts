@@ -2,6 +2,7 @@ import { GrammarUtils, type ValidationAcceptor, type ValidationChecks } from 'la
 import type { ClinicalDslAstType, Medication, Patient, Model } from './generated/ast.js';
 import { MonographValidation } from './monograph-validation.js';
 import { normalizeFrequency } from './frequency.js';
+import { orphanProductReferences, readProductReference } from './product-reference.js';
 import { hasExactDoseValue } from './dose-precision.js';
 import type { ClinicalDslServices } from './clinical-dsl-module.js';
 import {
@@ -11,7 +12,7 @@ import {
 export function registerValidationChecks(services: ClinicalDslServices): void {
     const validator = services.validation.ClinicalDslValidator;
     const checks: ValidationChecks<ClinicalDslAstType> = {
-        Model: validator.checkDuplicateNames,
+        Model: [validator.checkDuplicateNames, validator.checkAttachedProductReferences],
         Patient: validator.checkPatientStartsWithCapital,
         Medication: [validator.checkMedicationFields, validator.checkMedicationAmount, validator.checkProductQualifiers, validator.checkProductBinding]
     };
@@ -48,6 +49,14 @@ export class ClinicalDslValidator {
             });
         }
     }
+    checkAttachedProductReferences(model: Model, accept: ValidationAcceptor): void {
+        for (const marker of orphanProductReferences(model)) {
+            accept('error', 'This RxNorm product reference must precede its Medication declaration.', {
+                node: model, range: marker.range, code: 'rxnorm-reference'
+            });
+        }
+    }
+
     checkDuplicateNames(model: Model, accept: ValidationAcceptor): void {
         // Case-insensitive linking must never choose silently between two declarations.
         for (const [kind, group] of [['patient', model.patient], ['medication', model.medication], ['plan', model.plan]] as const) {
@@ -90,7 +99,8 @@ export class ClinicalDslValidator {
         if (form !== undefined && !form.trim()) {
             accept('error', 'Dose form cannot be empty.', { node: medication, property: 'doseForm' });
         }
-        if ((strength !== undefined) !== (form !== undefined)) {
+        const exactProduct = !!medication.productName?.trim() && /^[1-9]\d{0,19}$/.test(medication.rxcui ?? '');
+        if ((strength !== undefined && form === undefined && !exactProduct) || (form !== undefined && strength === undefined)) {
             accept('error', 'Specify strength and doseForm together to identify a product.', {
                 node: medication, property: strength !== undefined ? 'productStrength' : 'doseForm'
             });
@@ -98,6 +108,11 @@ export class ClinicalDslValidator {
     }
 
     checkProductBinding(medication: Medication, accept: ValidationAcceptor): void {
+        const reference = readProductReference(medication);
+        if (reference.status === 'invalid') {
+            accept('error', reference.message, { node: medication, property: 'name', code: 'rxnorm-reference' });
+            return;
+        }
         const { productName, rxcui, rxnormRelease } = medication;
         if (rxcui === undefined && (productName !== undefined || rxnormRelease !== undefined)) {
             accept('error', 'Select a product to supply its RxCUI. Example: product "Demo tablet" rxcui "900001" (fictional).', {
@@ -106,7 +121,7 @@ export class ClinicalDslValidator {
         }
         // Previously saved files can identify a product by RxCUI and a pinned release alone.
         if (rxcui !== undefined && productName === undefined && rxnormRelease === undefined) {
-            accept('error', 'A selected RxCUI requires a product name. Type a prefix after the colon, such as aspi, then choose a product and press Tab.', {
+            accept('error', 'A selected RxCUI requires a product name. Type a configured prefix after the colon, such as tyle, then press Tab to apply its default.', {
                 node: medication, property: 'rxcui'
             });
         }
