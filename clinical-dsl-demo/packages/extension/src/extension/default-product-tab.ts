@@ -179,7 +179,10 @@ export function registerDefaultProductTab(context: vscode.ExtensionContext, look
             } catch (error) {
                 if (!current()) return;
                 const reason = (error as { data?: { reason?: string } } | null)?.data?.reason;
-                if (reason === 'changedPreviewIdentity') {
+                if (reason === 'catalogServiceFailure') {
+                    void vscode.window.showWarningMessage((error as Error).message);
+                    if (state.selected.kind === 'catalog') await vscode.commands.executeCommand('tab');
+                } else if (reason === 'changedPreviewIdentity') {
                     observed = undefined;
                     void vscode.window.showWarningMessage('The catalog product changed. Type the prefix again to review the current suggestion.');
                 } else if (reason === 'externalMedicationReferences') {

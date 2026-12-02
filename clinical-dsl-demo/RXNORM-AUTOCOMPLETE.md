@@ -59,6 +59,18 @@ The empty preference map is the installation default. A workspace that needs a l
 
 A preference pins a specific Canadian presentation. An existing preferred product such as Tylenol Extra Strength can coexist with newly discovered products. On an empty colon the editor can use a workspace preference marked `default: true`. For a typed prefix the catalog resolves the matching ingredient or brand and checks which presentations are marketed in Canada. With no preference, a uniquely matched family uses the lowest verified marketed strength of a plain, single-ingredient oral tablet when available. Other formulations must resolve uniquely. Where several unrelated marketed ingredients match, type more letters. The bootstrap manifest seeds the cache for a few products. Other prescriptions use the same catalog discovery and monograph lookup. Product Details identifies the actual presentation and downloaded PDF.
 
+## If typing a prefix shows nothing
+
+In the trusted Extension Development Host, open a `.clinical` file, check that the status bar shows **Clinical DSL**, and type `tyl` on an empty line. Put the cursor immediately after the `l`. A first lookup can take a few seconds. Press Tab to accept or to see a catalog connection error. The preview requires both `clinicalDsl.rxnorm.searchEnabled` and `editor.inlineSuggest.enabled`.
+
+To check the native Windows installation independently of VS Code, run this PowerShell command on the machine running Scala. Use the port and release from your settings if they differ.
+
+```powershell
+Invoke-RestMethod 'http://127.0.0.1:8765/default-product?release=2026-10-05&q=tyl' -Headers @{'X-Aurora-Client'='vscode'} | Select-Object status, reason
+```
+
+A `selected` result confirms that the service found a Canadian product. If the connection is refused, check that the Scala service is running and can reach the PostgreSQL host and port selected at setup. If the response says `Unknown endpoint`, check whether an older Scala process is listening. The bootstrap can start the catalog service for the existing installation. In a container-based installation, run the check inside the runtime hosting the extension and Scala.
+
 ## Where the inline values come from
 
 | Field | Source |
