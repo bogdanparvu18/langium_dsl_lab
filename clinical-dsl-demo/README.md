@@ -344,7 +344,7 @@ These commands reflect the [CLI wrapper][cli-wrapper], [command registration][cl
 
 ### Use the VS Code language extension
 
-Open **`clinical-dsl-demo` itself** as the source workspace, complete the build, and select **Run Extension** from [.vscode/launch.json][launch]. In the Extension Development Host, open the included `.clinical` document and check that its language mode is **Clinical DSL**.
+Open **`clinical-dsl-demo` itself** as the source workspace. On a fresh checkout, run `npm ci` there first. Select **Run Extension** and press **F5**. The launch task generates the grammar, builds the extension and opens `examples/colon-help.clinical` in the Extension Development Host. The status bar for that file should show **Clinical DSL**. [Launch configuration][launch]
 
 The extension is configured to activate for `clinical-dsl` documents and start the Langium server. Language registration, successful extension activation, and working diagnostics are separate checks. A missing `out/extension/main.cjs` prevents activation even when the document's language label is visible.
 

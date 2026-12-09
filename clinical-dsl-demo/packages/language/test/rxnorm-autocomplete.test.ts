@@ -194,6 +194,48 @@ describe('local RxNorm product search', () => {
         source.dispose();
     });
 
+    test('native product lookups distinguish connection, release, catalog and endpoint failures from an actual miss', async () => {
+        const native = (search: RxNormProductSearch) => search.search('example', options, undefined, undefined, false, undefined, true);
+        for (const [status, code, detail] of [
+            [404, 'NOT_FOUND', 'matching Scala checkout'],
+            [404, 'RXNORM_RELEASE_UNAVAILABLE', options.release],
+            [503, 'DPD_UNAVAILABLE', 'DPD'],
+            [503, 'SEARCH_UNAVAILABLE', 'PostgreSQL']
+        ] as const) {
+            const search = new RxNormProductSearch(async () => Response.json({ code }, { status }), 0);
+            await expect(native(search)).rejects.toThrow(detail);
+        }
+        const oldReply = new RxNormProductSearch(async () => Response.json({
+            release: options.release, query: 'example', status: 'selected', item: discovered
+        }), 0);
+        await expect(native(oldReply)).rejects.toThrow('incompatible catalog response');
+        let offline = true;
+        const search = new RxNormProductSearch(async () => {
+            if (offline) throw new TypeError('fetch failed');
+            return discovery('example', 'not-found');
+        }, 0);
+        await expect(native(search)).rejects.toThrow('Cannot reach');
+        offline = false;
+        await expect(native(search)).resolves.toBeUndefined();
+    });
+
+    test('reports timeouts while user cancellations remain silent', async () => {
+        const stalled = new RxNormProductSearch(async (_url, init) => {
+            const signal = init!.signal!;
+            await new Promise<void>((_, reject) => {
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+            });
+            return discovery('example');
+        }, 0, 20);
+        const canceled = new CancellationTokenSource();
+        const lookup = () => stalled.search('example', options, canceled.token, undefined, false, undefined, true);
+        await expect(lookup()).rejects.toThrow('timed out');
+        const request = lookup();
+        canceled.cancel();
+        await expect(request).resolves.toBeUndefined();
+        canceled.dispose();
+    });
+
     test('short prefix, HTTP error and offline service return no product suggestions', async () => {
         const fetcher = vi.fn(async () => new Response('', { status: 503 }));
         const search = new RxNormProductSearch(fetcher, 0);

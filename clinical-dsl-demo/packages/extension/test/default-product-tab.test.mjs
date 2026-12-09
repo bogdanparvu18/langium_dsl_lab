@@ -245,3 +245,18 @@ test('native Tab checks the exact mass typed on the document before applying a c
     assert.equal(wrong.document.getText(), 'ex 300 mg');
     assert.equal(wrong.calls.at(-1)[0], 'tab');
 });
+
+test('a service failure stays quiet during preview and explicit Tab diagnoses it and can retry', async () => {
+    const h = setup('tyl');
+    const problem = Object.assign(new Error('Cannot reach the Scala product service.'), { data: { reason: 'catalogServiceFailure' } });
+    h.onReply(() => { throw problem; });
+    await assert.rejects(h.peek(), /Cannot reach/);
+    assert.deepEqual(h.notices, []);
+    await h.press();
+    assert.deepEqual(h.notices, [problem.message]);
+    assert.equal(h.calls.at(-1)[0], 'tab');
+    assert.equal(h.patches.length, 0);
+    h.onReply(() => {});
+    await h.press();
+    assert.equal(h.patches.length, 1);
+});
